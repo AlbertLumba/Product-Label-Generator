@@ -1,5 +1,5 @@
 import { config } from "dotenv";
-import { defineConfig, env } from "prisma/config";
+import { defineConfig } from "prisma/config";
 
 // Credentials live in .env.
 config({ path: ".env" });
@@ -9,6 +9,8 @@ export default defineConfig({
   migrations: { path: "prisma/migrations", seed: "tsx prisma/seed.ts" },
   datasource: {
     // Session-mode pooler (port 5432) — used by `prisma migrate` / `db push`.
-    url: env("DIRECT_URL"),
+    // `prisma generate` (run during the Vercel build) never connects, so a missing URL must not break it;
+    // migrate/seed still fail loudly against the placeholder if DIRECT_URL isn't set.
+    url: process.env.DIRECT_URL ?? process.env.DATABASE_URL ?? "postgresql://missing:missing@localhost:5432/missing",
   },
 });
