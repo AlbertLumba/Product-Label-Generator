@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { pickSpecies, SPECIES, type Species } from "./species";
 import { buildFish, disposeObject, type FishRig } from "./fishModel";
-import { buildWorld, waveH } from "./world";
+import { buildWorld, waveH, inLake, LAKE } from "./world";
 
 export type HintTone = "normal" | "alert" | "warn";
 
@@ -103,11 +103,11 @@ interface Fight {
 const EYE = new THREE.Vector3(0, 2.05, 3.2); // the player's eye; x/z change as they walk the dock
 // Walkable part of the dock (deck spans x ±1.35, z 1.04 → 8.85)
 const WALK = { minX: -1.15, maxX: 1.15, minZ: 1.5, maxZ: 8.45, speed: 2.6, run: 4.2 };
-const FISH_X = 33;
-const FISH_Z_MIN = -47;
+const FISH_X = 75;
 const FISH_Z_MAX = 5;
 const FISH_COUNT = 18;
 const ROD_BASE = 0.42;
+const ROD_POS = { x: 0.27, y: -0.2, z: -0.5 }; // where the rod + hands sit in the first-person view
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 const rnd = (a: number, b: number) => a + Math.random() * (b - a);
@@ -134,71 +134,192 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
 
   // ---------------------------------------------------------------- rod (first person)
   const rodRoot = new THREE.Group();
-  rodRoot.position.set(0.36, -0.34, -0.5);
+  rodRoot.position.set(ROD_POS.x, ROD_POS.y, ROD_POS.z);
   rodRoot.rotation.order = "YXZ";
   rodRoot.rotation.y = 0.04;
   camera.add(rodRoot);
 
-  const taperedSeg = (len: number, r0: number, r1: number, color: number) => {
-    const geo = new THREE.CylinderGeometry(r1, r0, len, 8);
-    geo.translate(0, len / 2, 0);
-    geo.rotateX(-Math.PI / 2); // axis now runs toward -Z
-    return new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color }));
+  // Gear: a spinning rod (EVA/cork handle, reel seat, gloss blank, under-slung guides) with a
+  // Shimano-style spinning reel (rotor + bail arm, gold spool, side crank with knob).
+  const phong = (color: number, shininess = 60, specular = 0x555555) => new THREE.MeshPhongMaterial({ color, shininess, specular });
+  /** cylinder along Z from z0 toward z1 */
+  const zCyl = (r0: number, r1: number, z0: number, z1: number, mat: THREE.Material, seg = 14) => {
+    const len = Math.abs(z1 - z0);
+    const geo = new THREE.CylinderGeometry(r1, r0, len, seg).rotateX(-Math.PI / 2); // +y end becomes the -Z end
+    const m = new THREE.Mesh(geo, mat);
+    m.position.z = (z0 + z1) / 2;
+    return m;
   };
-  const grip = taperedSeg(0.32, 0.026, 0.024, 0x8a5a2a);
-  grip.position.z = 0.12;
-  rodRoot.add(grip);
+  const eva = phong(0x1f2024, 20, 0x222222);
+  const cork = phong(0xb98a55, 10, 0x111111);
+  const chrome = phong(0xc4c8d0, 90, 0xffffff);
+  const graphite = phong(0x15171b, 70);
+  const gold = phong(0xc9a24a, 90, 0xffe9a8);
+  const redWrap = phong(0xa81c26, 40);
+
+  // handle: rubber butt cap, EVA rear grip with cork rings, reel seat, cork fore grip
+  rodRoot.add(zCyl(0.02, 0.026, 0.25, 0.22, graphite));
+  rodRoot.add(zCyl(0.026, 0.026, 0.22, 0.02, eva));
+  for (const z of [0.2, 0.15, 0.1, 0.05]) rodRoot.add(zCyl(0.0275, 0.0275, z, z - 0.012, cork));
+  rodRoot.add(zCyl(0.03, 0.03, 0.02, -0.12, graphite)); // reel seat body
+  rodRoot.add(zCyl(0.033, 0.033, 0.02, 0.0, chrome)); // rear hood
+  rodRoot.add(zCyl(0.033, 0.033, -0.105, -0.125, chrome)); // front locking nut
+  rodRoot.add(zCyl(0.0305, 0.0305, -0.01, -0.016, gold));
+  rodRoot.add(zCyl(0.026, 0.022, -0.125, -0.23, cork)); // fore grip
+
+  const bladeMat = [phong(0x141a26, 110, 0x8899bb), phong(0x161c2a, 110, 0x8899bb), phong(0x1a2030, 110, 0x8899bb)];
+  const blank = (len: number, r0: number, r1: number, mat: THREE.Material) => zCyl(r0, r1, 0, -len, mat, 10);
+  const ringMat = phong(0xd8dce4, 100, 0xffffff);
+  /** under-slung line guide: a ring hanging below the blank, held by a red thread wrap */
+  const guideRings: THREE.Object3D[] = []; // the fishing line threads through these, reel -> tip
+  const addGuide = (parent: THREE.Object3D, z: number, r: number, rr: number) => {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(rr, 0.0032, 6, 16), ringMat);
+    ring.position.set(0, -(r + rr), z);
+    const wrap = zCyl(r + 0.0025, r + 0.0025, z + 0.014, z - 0.014, redWrap, 8);
+    parent.add(ring, wrap);
+    guideRings.push(ring);
+  };
   const seg1 = new THREE.Group();
-  seg1.add(taperedSeg(0.85, 0.02, 0.015, 0x1c1c22));
+  seg1.position.z = -0.23;
+  seg1.add(blank(0.62, 0.0195, 0.0155, bladeMat[0]));
+  addGuide(seg1, -0.14, 0.0178, 0.019);
+  addGuide(seg1, -0.36, 0.0166, 0.015);
   const seg2 = new THREE.Group();
-  seg2.position.z = -0.85;
-  seg2.add(taperedSeg(0.75, 0.015, 0.011, 0x24242c));
+  seg2.position.z = -0.62;
+  seg2.add(blank(0.75, 0.0155, 0.0112, bladeMat[1]));
+  addGuide(seg2, -0.18, 0.0145, 0.0125);
+  addGuide(seg2, -0.4, 0.013, 0.0105);
+  addGuide(seg2, -0.62, 0.0118, 0.009);
   const seg3 = new THREE.Group();
   seg3.position.z = -0.75;
-  seg3.add(taperedSeg(0.65, 0.011, 0.006, 0x2c2c36));
+  seg3.add(blank(0.65, 0.0112, 0.0055, bladeMat[2]));
+  addGuide(seg3, -0.17, 0.0103, 0.008);
+  addGuide(seg3, -0.4, 0.0085, 0.0068);
   const tip = new THREE.Object3D();
   tip.position.z = -0.65;
+  const tipRing = new THREE.Mesh(new THREE.TorusGeometry(0.0055, 0.0026, 6, 12), ringMat);
+  tip.add(tipRing);
   seg3.add(tip);
   seg2.add(seg3);
   seg1.add(seg2);
   rodRoot.add(seg1);
 
-  const reel = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.05, 0.05, 0.05, 14).rotateZ(Math.PI / 2),
-    new THREE.MeshLambertMaterial({ color: 0xc8ccd4 }),
+  // spinning reel hanging under the seat (axis of rotor and spool runs along the rod)
+  const reel = new THREE.Group();
+  reel.position.set(0, -0.1, -0.05);
+  const bodyMat = phong(0x2a2e35, 70, 0x99a0aa);
+  const housing = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 12), bodyMat);
+  housing.scale.set(0.052, 0.07, 0.1);
+  const foot = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.04, 0.11), bodyMat);
+  foot.position.set(0, 0.06, 0.0);
+  const cover = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.012, 20).rotateZ(Math.PI / 2), chrome);
+  cover.position.set(-0.052, -0.005, 0.015); // side plate where the handle mounts
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.012, 14).rotateZ(Math.PI / 2), gold);
+  cap.position.set(-0.058, -0.005, 0.015);
+  reel.add(housing, foot, cover, cap);
+  // brand decal on the body
+  const dc = document.createElement("canvas");
+  dc.width = 256;
+  dc.height = 64;
+  const dctx = dc.getContext("2d");
+  if (dctx) {
+    dctx.fillStyle = "#2a2e35";
+    dctx.fillRect(0, 0, 256, 64);
+    dctx.fillStyle = "#e8d9a0";
+    dctx.font = "bold 40px Arial, sans-serif";
+    dctx.textAlign = "center";
+    dctx.textBaseline = "middle";
+    dctx.fillText("SHIMANO", 128, 34);
+  }
+  const decal = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.075, 0.019),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(dc) }),
   );
-  reel.position.set(0.0, -0.06, -0.1);
+  decal.position.set(-0.054, -0.047, -0.035);
+  decal.rotation.y = -Math.PI / 2;
+  reel.add(decal);
+  // spool + wound line, in front of the rotor
+  const spoolAxis = new THREE.Group();
+  spoolAxis.position.set(0, 0.022, 0);
+  spoolAxis.add(zCyl(0.056, 0.056, -0.095, -0.108, chrome, 24)); // back lip
+  spoolAxis.add(zCyl(0.044, 0.044, -0.108, -0.15, gold, 24)); // spool body
+  spoolAxis.add(zCyl(0.0535, 0.0535, -0.108, -0.15, new THREE.MeshLambertMaterial({ color: 0xf4f6f0, emissive: 0x555555 }), 24)); // wound line
+  spoolAxis.add(zCyl(0.056, 0.056, -0.15, -0.162, gold, 24)); // front lip
+  spoolAxis.add(zCyl(0.016, 0.016, -0.162, -0.17, chrome, 12)); // drag knob
+  reel.add(spoolAxis);
+  // rotor with bail arm: spins about the same axis while reeling
+  const rotor = new THREE.Group();
+  rotor.position.set(0, 0.022, -0.04);
+  rotor.add(zCyl(0.056, 0.05, -0.0, -0.05, phong(0x181a1f, 60, 0x445566), 22));
+  for (const sx of [-1, 1]) {
+    const arm = zCyl(0.004, 0.004, -0.04, -0.17, chrome, 6);
+    arm.position.x = sx * 0.062;
+    rotor.add(arm);
+  }
+  const bail = new THREE.Mesh(new THREE.TorusGeometry(0.062, 0.0045, 6, 20, Math.PI), chrome);
+  bail.position.z = -0.17;
+  rotor.add(bail);
+  reel.add(rotor);
+  const lineStart = new THREE.Object3D(); // where the line leaves the spool (bail roller)
+  lineStart.position.set(0, 0.022 + 0.057, -0.16);
+  reel.add(lineStart);
   rodRoot.add(reel);
-  // crank handle: a short arm that orbits the reel axis (X) with a knob on the end
+
+  // crank handle on the left side plate: arm that orbits the reel axis (X) + EVA knob
   const CRANK_R = 0.07;
   const crank = new THREE.Group();
-  crank.position.set(0.045, -0.06, -0.1);
-  const crankMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
-  const crankArm = new THREE.Mesh(new THREE.BoxGeometry(0.008, CRANK_R, 0.008).translate(0, CRANK_R / 2, 0), crankMat);
-  const crankKnob = new THREE.Mesh(new THREE.SphereGeometry(0.016, 8, 6), new THREE.MeshLambertMaterial({ color: 0xd8a03a }));
-  crankKnob.position.set(0.018, CRANK_R, 0);
-  crank.add(crankArm, crankKnob);
+  crank.position.set(-0.066, -0.105, -0.035);
+  const crankArm = new THREE.Mesh(new THREE.BoxGeometry(0.01, CRANK_R, 0.012).translate(0, CRANK_R / 2, 0), chrome);
+  const crankKnob = new THREE.Mesh(new THREE.CylinderGeometry(0.0095, 0.0095, 0.04, 12).rotateZ(Math.PI / 2), phong(0x151515, 20, 0x222222));
+  crankKnob.position.set(-0.025, CRANK_R, 0);
+  const crankCap = new THREE.Mesh(new THREE.SphereGeometry(0.0095, 10, 8), gold);
+  crankCap.position.set(-0.046, CRANK_R, 0);
+  crank.add(crankArm, crankKnob, crankCap);
   rodRoot.add(crank);
 
+  // right hand wraps the rear grip; the jacket sleeve runs back toward the camera
   const jacket = new THREE.MeshLambertMaterial({ color: 0x2a5a8a });
   const skin = new THREE.MeshLambertMaterial({ color: 0xe0b090 });
   const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.065, 0.7, 10).rotateX(Math.PI / 2), jacket);
-  forearm.position.set(0.03, -0.14, 0.45);
+  forearm.position.set(0.03, -0.12, 0.5);
   forearm.rotation.x = -0.25;
   rodRoot.add(forearm);
-  const hand = new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 10), skin);
-  hand.position.set(0, -0.03, 0.02);
-  hand.scale.set(1, 0.9, 1.3);
+  // Hands are closed fists that fully enclose what they hold (the grip / the crank knob), so nothing
+  // pokes through the skin: the held part only shows where it leaves the fist.
+  const hand = new THREE.Group();
+  hand.position.set(0, 0, 0.1);
+  const fist = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), skin);
+  fist.scale.set(0.044, 0.043, 0.066);
+  fist.position.set(0, -0.004, 0);
+  hand.add(fist);
+  for (let i = 0; i < 4; i++) {
+    // curled fingers seen from the left side, stacked along the grip
+    const f = new THREE.Mesh(new THREE.CapsuleGeometry(0.0105, 0.02, 4, 8), skin);
+    f.position.set(-0.034, -0.012, -0.045 + i * 0.03);
+    hand.add(f);
+  }
+  const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.0115, 0.045, 4, 8).rotateX(Math.PI / 2), skin);
+  thumb.position.set(-0.012, 0.038, -0.008);
+  thumb.rotation.y = 0.15;
+  hand.add(thumb);
+  const wrist = new THREE.Mesh(new THREE.CapsuleGeometry(0.026, 0.12, 4, 10).rotateX(Math.PI / 2), skin);
+  wrist.position.set(0.006, -0.02, 0.12);
+  wrist.rotation.x = -0.12;
+  hand.add(wrist);
   rodRoot.add(hand);
 
-  // the free hand that grabs the crank knob and spins it while reeling
+  // the free (left) hand grabs the crank knob and spins it while reeling
   const reelHand = new THREE.Group();
-  const reelPalm = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 10), skin);
-  reelPalm.scale.set(0.8, 0.9, 1.2);
+  const reelFist = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), skin);
+  reelFist.scale.set(0.03, 0.034, 0.034);
+  const reelThumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.009, 0.02, 4, 8).rotateZ(Math.PI / 2), skin);
+  reelThumb.position.set(0.005, 0.03, -0.012);
+  const reelWrist = new THREE.Mesh(new THREE.CapsuleGeometry(0.022, 0.09, 4, 10).rotateX(Math.PI / 2), skin);
+  reelWrist.position.set(-0.025, -0.008, 0.085);
   const reelArm = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.06, 0.6, 10).rotateX(Math.PI / 2), jacket);
-  reelArm.position.set(-0.05, -0.04, 0.32);
-  reelArm.rotation.y = -0.12;
-  reelHand.add(reelPalm, reelArm);
+  reelArm.position.set(-0.1, -0.03, 0.42);
+  reelArm.rotation.y = -0.3;
+  reelHand.add(reelFist, reelThumb, reelWrist, reelArm);
   reelHand.visible = false;
   rodRoot.add(reelHand);
   let crankAngle = 0;
@@ -235,6 +356,29 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
   line.frustumCulled = false;
   line.visible = false;
   scene.add(line);
+
+  // the line you can see on the rod: spool -> every guide -> tip (always there, bends with the rod)
+  const ROD_PTS = guideRings.length + 2;
+  const rodLinePos = new Float32Array(ROD_PTS * 3);
+  const rodLineGeo = new THREE.BufferGeometry();
+  rodLineGeo.setAttribute("position", new THREE.BufferAttribute(rodLinePos, 3));
+  const rodLine = new THREE.Line(rodLineGeo, line.material);
+  rodLine.frustumCulled = false;
+  scene.add(rodLine);
+  const _wp = new THREE.Vector3();
+  function updateRodLine() {
+    camera.updateMatrixWorld(true);
+    lineStart.getWorldPosition(_wp);
+    rodLinePos.set([_wp.x, _wp.y, _wp.z], 0);
+    guideRings.forEach((g, i) => {
+      g.getWorldPosition(_wp);
+      rodLinePos.set([_wp.x, _wp.y, _wp.z], (i + 1) * 3);
+    });
+    tip.getWorldPosition(_wp);
+    rodLinePos.set([_wp.x, _wp.y, _wp.z], (ROD_PTS - 1) * 3);
+    rodLineGeo.attributes.position.needsUpdate = true;
+    rodLine.visible = rodRoot.visible;
+  }
 
   // ---------------------------------------------------------------- ripples + splashes
   const ringGeo = new THREE.RingGeometry(0.92, 1, 40).rotateX(-Math.PI / 2);
@@ -702,6 +846,8 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
   let fallback = false;
   let everLocked = false;
   let rodPitch = ROD_BASE;
+  let tug = 0; // 0..1: how hard a hooked fish is currently pulling the rod
+  let tugYaw = 0;
   let reelArmed = false; // the current click began while the bait was in the water, so it means "reel"
   let wakeT = 0;
   let reelTick = 0;
@@ -730,6 +876,15 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
   const isActive = () => locked || fallback;
 
   // ---------------------------------------------------------------- fish
+  /** a random spot of open water within fishing range of the pier */
+  function randomLakePoint(margin: number) {
+    for (let tries = 0; tries < 40; tries++) {
+      const x = rnd(-65, 65);
+      const z = rnd(-75, -2);
+      if (inLake(x, z, margin) && Math.hypot(x, z - 6) < 60) return { x, z };
+    }
+    return { x: 0, z: -20 };
+  }
   function spawnFish(far = false) {
     const sp = pickSpecies();
     const u = Math.pow(Math.random(), 1.6);
@@ -738,8 +893,9 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     let x = 0;
     let z = 0;
     for (let tries = 0; tries < 12; tries++) {
-      x = rnd(-FISH_X + 2, FISH_X - 2);
-      z = rnd(FISH_Z_MIN + 2, -2);
+      const q = randomLakePoint(3);
+      x = q.x;
+      z = q.z;
       const farEnough = !bait.active || Math.hypot(x - bait.x, z - bait.z) > 14;
       const notNearPlayer = !far || Math.hypot(x - EYE.x, z - EYE.z) > 20;
       if (farEnough && notNearPlayer) break;
@@ -789,7 +945,7 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
   function updateFish(f: Fish, dt: number) {
     f.cooldown = Math.max(0, f.cooldown - dt);
     f.phase += dt;
-    const boundsOut = f.x < -FISH_X || f.x > FISH_X || f.z < FISH_Z_MIN || f.z > FISH_Z_MAX;
+    const boundsOut = !inLake(f.x, f.z, 0.5) || f.z > FISH_Z_MAX;
     let ty = f.depth + 0.2 * Math.sin(f.phase * 0.5);
     let wagRate = 4;
 
@@ -797,8 +953,9 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
       case "wander": {
         f.retarget -= dt;
         if (f.retarget <= 0 || Math.hypot(f.tx - f.x, f.tz - f.z) < 1.5 || boundsOut) {
-          f.tx = rnd(-FISH_X + 3, FISH_X - 3);
-          f.tz = rnd(FISH_Z_MIN + 3, -1);
+          const q = randomLakePoint(3);
+          f.tx = q.x;
+          f.tz = q.z;
           f.retarget = rnd(3, 8);
         }
         const v = f.sp.speed * (0.55 + 0.35 * Math.sin(f.phase * 0.8));
@@ -885,7 +1042,7 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
         wagRate = 14;
         f.stateT -= dt;
         if (f.stateT <= 0) f.state = "wander";
-        if (boundsOut) f.heading = Math.atan2(-18 - f.z, -f.x);
+        if (boundsOut) f.heading = Math.atan2(LAKE.cz - f.z, LAKE.cx - f.x);
         break;
       }
       case "hooked":
@@ -915,7 +1072,7 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     const d = clamp(d0 * (1 + clamp(pitch, -0.3, 0.5) * 0.35), 4, 34);
     const tx = EYE.x - Math.sin(yaw) * d;
     const tz = EYE.z - Math.cos(yaw) * d;
-    const valid = Math.abs(tx) < 34 && tz < 7.5 && tz > FISH_Z_MIN + 2 && (Math.abs(tx) > 1.7 || tz < 0.5);
+    const valid = inLake(tx, tz, 2) && tz < 7.5 && (Math.abs(tx) > 1.7 || tz < 0.5);
     swingT = 0.2;
     if (!valid) {
       cb.onToast("Aim at open water!");
@@ -1397,6 +1554,7 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     else if (phase === "fight" && fight) {
       target = ROD_BASE + 0.22 + Math.sin(t * 24) * 0.012 * (fight.tension / 100);
       bend = 0.1 + 0.55 * (fight.tension / 100);
+      if (pressed && !fight.pulling) target += Math.sin(crankAngle * 0.35) * 0.03; // pumping the rod while winding
     } else if (phase === "bite") {
       target = ROD_BASE + 0.07 + Math.sin(t * 30) * 0.02;
       bend = 0.25;
@@ -1406,23 +1564,41 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     }
     if (swingT > 0) bend = 0.35;
     swingT = Math.max(0, swingT - dt);
+    // the fish surging: the rod is yanked forward and down, swings toward it, and bows deeply
+    const pulling = phase === "fight" && !!fight && fight.pulling;
+    tug += ((pulling ? 1 : 0) - tug) * (1 - Math.exp(-dt * (pulling ? 14 : 6)));
+    let bearing = 0;
+    if (phase === "fight" && fight) {
+      const dx = fight.fish.x - EYE.x;
+      const dz = fight.fish.z - EYE.z;
+      bearing = Math.atan2(dx * Math.cos(yaw) - dz * Math.sin(yaw), -dx * Math.sin(yaw) - dz * Math.cos(yaw));
+    }
+    tugYaw += (clamp(bearing, -1, 1) * 0.3 * (phase === "fight" ? 1 : 0) - tugYaw) * (1 - Math.exp(-dt * 5));
+    bend += 0.55 * tug;
+    target -= 0.16 * tug;
+    target += Math.sin(t * 22) * 0.018 * tug;
     rodPitch += (target - rodPitch) * (1 - Math.exp(-dt * (swingT > 0 ? 30 : 10)));
     rodRoot.rotation.x = rodPitch;
-    rodRoot.position.y = -0.34 - rodHide * 1.3;
+    rodRoot.rotation.y = 0.04 - tugYaw;
+    rodRoot.position.x = ROD_POS.x + tugYaw * 0.12;
+    rodRoot.position.y = ROD_POS.y - rodHide * 1.3 - 0.035 * tug + Math.sin(t * 30) * 0.004 * tug;
+    rodRoot.position.z = ROD_POS.z - 0.06 * tug;
+    if (pulling) shake = Math.max(shake, 0.18);
     seg1.rotation.x = -bend * 0.25;
     seg2.rotation.x = -bend * 0.4;
     seg3.rotation.x = -bend * 0.5;
     const reeling = (phase === "fight" && pressed) || bait.moving || phase === "retrieving";
     if (reeling) crankAngle -= dt * (phase === "fight" ? 17 : 13);
     crank.rotation.x = crankAngle;
+    rotor.rotation.z = -crankAngle * 2.4; // rotor whirls faster than the crank (gear ratio, eased for the eye)
     reelHandAmt += ((reeling ? 1 : 0) - reelHandAmt) * (1 - Math.exp(-dt * 12));
     reelHand.visible = reelHandAmt > 0.03;
     if (reelHand.visible) {
-      // follow the knob around its circle; slide in from below-left when it starts
+      // follow the knob around its circle; slide in from the lower left when it starts
       const ky = CRANK_R * Math.cos(crankAngle);
       const kz = CRANK_R * Math.sin(crankAngle);
       const k = 1 - reelHandAmt;
-      reelHand.position.set(crank.position.x + 0.03 - k * 0.2, crank.position.y + ky - k * 0.18, crank.position.z + kz + k * 0.15);
+      reelHand.position.set(crank.position.x - 0.03 - k * 0.25, crank.position.y + ky - k * 0.18, crank.position.z + kz + k * 0.12);
       reelHand.rotation.x = -Math.sin(crankAngle) * 0.18;
     }
     const tens = phase === "fight" && fight ? fight.tension / 100 : 0;
@@ -1640,6 +1816,7 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     for (const f of fishes) if (f.state !== "hooked") updateFish(f, gdt);
     updatePhase(gdt);
     updateBobber(gdt);
+    updateRodLine();
     updateLine();
     updateTank(dt);
     updateSell(dt);

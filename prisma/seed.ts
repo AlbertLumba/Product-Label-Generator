@@ -42,6 +42,12 @@ const UPGRADES: UpgradeSeed[] = [
 ];
 
 async function main() {
+  // species that were removed from the game: clear anything that points at them, then the row itself
+  const keep = SPECIES.map((s) => s.id);
+  const gone = { speciesId: { notIn: keep } };
+  await prisma.aquariumFish.deleteMany({ where: gone });
+  await prisma.speciesRecord.deleteMany({ where: gone });
+  await prisma.species.deleteMany({ where: { id: { notIn: keep } } });
   for (const s of SPECIES) {
     const rarity = s.rarity.toUpperCase() as Rarity;
     const data = {

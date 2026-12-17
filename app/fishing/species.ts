@@ -65,13 +65,6 @@ export const SPECIES: Species[] = [
     desc: "A big, stubborn bottom feeder. Strong for its size.",
   },
   {
-    id: "ranchu", name: "Ranchu", rarity: "Uncommon", spawn: 10, kg: [0.15, 0.6],
-    len: 0.8, height: 0.62, width: 0.5, color: 0x35353d, belly: 0xf28a1e, fin: 0x4a4a54,
-    tail: "fan", tailSize: 0.55, hump: 0xe8381c, noDorsal: true,
-    pull: 0.55, speed: 0.7,
-    desc: "The 'king of goldfish': egg-shaped body, no dorsal fin, a dark back, orange belly and a lumpy red head hood.",
-  },
-  {
     id: "trout", name: "Rainbow Trout", rarity: "Uncommon", spawn: 8, kg: [0.5, 4],
     len: 1.15, height: 0.3, width: 0.22, color: 0x7a9a8a, belly: 0xf0e0d8, fin: 0xd8a090,
     tail: "fork", tailSize: 0.24, stripe: 0xe0507a, pull: 1.1, speed: 1.5,

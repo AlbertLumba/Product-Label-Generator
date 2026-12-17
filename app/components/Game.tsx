@@ -558,7 +558,7 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/45 p-4">
           <div className="w-full max-w-lg rounded-2xl border border-white/20 bg-[#0d1a22]/90 p-8 text-center backdrop-blur">
             <h1 style={{ fontFamily: "var(--font-bangers), cursive", fontSize: 64, letterSpacing: 2, lineHeight: 1 }}>Still Waters</h1>
-            <p className="mt-2 text-sm text-white/70">First-person freshwater fishing. Ranchu, koi, bass, trout… and the occasional boot.</p>
+            <p className="mt-2 text-sm text-white/70">First-person freshwater fishing. Koi, bass, trout… and the occasional boot.</p>
 
             <ul className="mx-auto mt-6 max-w-sm space-y-2 text-left text-xs leading-5 text-white/80">
               <li><b className="text-sky-300">Mouse</b> — look around (arrow keys also work) · <b className="text-sky-300">W A S D</b> walk along the dock (<b className="text-sky-300">Shift</b> to hurry)</li>

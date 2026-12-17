@@ -11,6 +11,37 @@ export function waveH(x: number, z: number, t: number): number {
   );
 }
 
+/**
+ * The lake is an irregular, natural-looking basin (not a rectangle): a big ellipse whose shoreline is
+ * pushed in and out by a few low-frequency waves, forming coves and points. The dock end of the south
+ * shore is kept untouched so the player's pier and the aquarium behind it always sit on straight land.
+ */
+export const LAKE = { cx: 0, cz: -32, rx: 70, rz: 40 };
+const wrapA = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+function lakeMul(th: number): number {
+  const n =
+    0.1 * Math.sin(2 * th + 0.8) + 0.08 * Math.sin(3 * th + 2.1) + 0.06 * Math.sin(5 * th + 4.0) + 0.035 * Math.sin(8 * th + 1.3);
+  const d = wrapA(th - Math.PI / 2);
+  return 1 + n * (1 - Math.exp(-(d * d) / 0.08));
+}
+/** shoreline point at ellipse angle th; `inset` pulls it toward the middle of the lake (world units) */
+export function lakeEdge(th: number, inset = 0): { x: number; z: number } {
+  const m = lakeMul(th);
+  const x = LAKE.cx + LAKE.rx * m * Math.cos(th);
+  const z = LAKE.cz + LAKE.rz * m * Math.sin(th);
+  if (!inset) return { x, z };
+  const dx = LAKE.cx - x;
+  const dz = LAKE.cz - z;
+  const l = Math.hypot(dx, dz) || 1;
+  return { x: x + (dx / l) * inset, z: z + (dz / l) * inset };
+}
+/** is (x, z) open water, at least `margin` units from the shore? */
+export function inLake(x: number, z: number, margin = 0): boolean {
+  const u = (x - LAKE.cx) / LAKE.rx;
+  const v = (z - LAKE.cz) / LAKE.rz;
+  return Math.hypot(u, v) < lakeMul(Math.atan2(v, u)) - margin / 45;
+}
+
 function rng(seed: number) {
   return () => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -56,20 +87,157 @@ export function buildWorld(scene: THREE.Scene): World {
   sunDisc.position.set(-70, 48, -160);
   scene.add(sunDisc);
 
+  // ---- sun glow + god rays + drifting motes ----
+  const radial = (stops: [number, string][]) => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 256;
+    const x = c.getContext("2d")!;
+    const g = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+    for (const [o, col] of stops) g.addColorStop(o, col);
+    x.fillStyle = g;
+    x.fillRect(0, 0, 256, 256);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  };
+  const glowTex = radial([[0, "rgba(255,244,205,1)"], [0.18, "rgba(255,232,170,0.55)"], [0.5, "rgba(255,214,140,0.16)"], [1, "rgba(255,200,120,0)"]]);
+  const glow = new THREE.Sprite(
+    new THREE.SpriteMaterial({ map: glowTex, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, transparent: true }),
+  );
+  glow.position.copy(sunDisc.position);
+  glow.scale.setScalar(150);
+  scene.add(glow);
+
+  // shaft texture: soft across the width, strongest at the sun end, fading toward the viewer
+  const shaftCanvas = document.createElement("canvas");
+  shaftCanvas.width = 64;
+  shaftCanvas.height = 256;
+  const sx = shaftCanvas.getContext("2d")!;
+  const img = sx.createImageData(64, 256);
+  for (let y = 0; y < 256; y++) {
+    for (let x = 0; x < 64; x++) {
+      const across = Math.sin((x / 63) * Math.PI);
+      const along = Math.pow(1 - y / 255, 1.4) * Math.min(1, (y / 255) * 14); // y=0 at the sun end
+      const a = Math.pow(across, 1.6) * along;
+      const k = (y * 64 + x) * 4;
+      img.data[k] = 255;
+      img.data[k + 1] = 238;
+      img.data[k + 2] = 190;
+      img.data[k + 3] = Math.round(255 * a);
+    }
+  }
+  sx.putImageData(img, 0, 0);
+  const shaftTex = new THREE.CanvasTexture(shaftCanvas);
+  shaftTex.colorSpace = THREE.SRGBColorSpace;
+  interface Ray { mesh: THREE.Mesh; base: number; ph: number; sp: number }
+  const rays: Ray[] = [];
+  const camGuess = new THREE.Vector3(0, 2, 6);
+  for (let i = 0; i < 16; i++) {
+    const target = new THREE.Vector3(between(-70, 45), -1, between(-45, -2));
+    const d = target.clone().sub(sunDisc.position);
+    const L = d.length();
+    d.normalize();
+    const mid = sunDisc.position.clone().addScaledVector(d, L * 0.5);
+    const toCam = camGuess.clone().sub(mid).normalize();
+    const right = new THREE.Vector3().crossVectors(d, toCam).normalize();
+    const nrm = new THREE.Vector3().crossVectors(right, d).normalize();
+    const w = between(5, 16);
+    const mat = new THREE.MeshBasicMaterial({
+      map: shaftTex, color: 0xfff0c8, transparent: true, opacity: 0.1, blending: THREE.AdditiveBlending,
+      depthWrite: false, side: THREE.DoubleSide, fog: false,
+    });
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, L), mat);
+    m.matrixAutoUpdate = false;
+    m.matrix.makeBasis(right, d.clone().negate(), nrm).setPosition(mid); // plane +Y runs toward the sun, so texture y=0 is at the sun end
+    m.renderOrder = 3;
+    scene.add(m);
+    rays.push({ mesh: m, base: between(0.12, 0.26), ph: between(0, 6.28), sp: between(0.2, 0.55) });
+  }
+
+  // dust / pollen motes drifting through the light around the dock
+  const MOTES = 140;
+  const motePos = new Float32Array(MOTES * 3);
+  const moteSeed: number[] = [];
+  for (let i = 0; i < MOTES; i++) {
+    motePos[i * 3] = between(-9, 9);
+    motePos[i * 3 + 1] = between(0.3, 5);
+    motePos[i * 3 + 2] = between(-12, 10);
+    moteSeed.push(between(0, 6.28));
+  }
+  const moteGeo = new THREE.BufferGeometry();
+  moteGeo.setAttribute("position", new THREE.BufferAttribute(motePos, 3));
+  const moteMat = new THREE.PointsMaterial({
+    map: radial([[0, "rgba(255,244,200,1)"], [0.4, "rgba(255,232,160,0.45)"], [1, "rgba(255,230,160,0)"]]),
+    size: 0.11, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
+  });
+  const motes = new THREE.Points(moteGeo, moteMat);
+  motes.frustumCulled = false;
+  scene.add(motes);
+
   // ---- water ----
   const waterGeo = new THREE.PlaneGeometry(260, 260, 110, 110);
   waterGeo.rotateX(-Math.PI / 2);
-  const water = new THREE.Mesh(
-    waterGeo,
-    new THREE.MeshPhongMaterial({
-      color: 0x2b8c9c,
-      transparent: true,
-      opacity: 0.6,
-      shininess: 110,
-      specular: 0x99bbcc,
-      depthWrite: false,
-    }),
-  );
+  const waterMat = new THREE.MeshPhongMaterial({
+    color: 0x2b8c9c,
+    transparent: true,
+    opacity: 0.6,
+    shininess: 140,
+    specular: 0xbbd8e8,
+    depthWrite: false,
+  });
+  // Surface shading on top of Phong: fine moving ripples that perturb the normal, a fresnel mix toward the
+  // sky at grazing angles, and a glittering sun path (reflection of the sun disc).
+  const sunDir = new THREE.Vector3(-70, 48, -160).normalize();
+  const waterU = { uTime: { value: 0 }, uSunDir: { value: sunDir } };
+  waterMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = waterU.uTime;
+    shader.uniforms.uSunDir = waterU.uSunDir;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vWPos;
+uniform float uTime;
+uniform vec3 uSunDir;
+vec2 rippleGrad(vec2 p, float t) {
+  vec2 g = vec2(0.0);
+  float a;
+  a = p.x * 2.3 + t * 1.5;               g += vec2(cos(a) * 2.3, 0.0);
+  a = p.y * 2.9 - t * 1.2;               g += vec2(0.0, cos(a) * 2.9);
+  a = (p.x + p.y) * 4.7 + t * 2.1;       g += vec2(cos(a), cos(a)) * 4.7;
+  a = (p.x - p.y) * 6.1 - t * 2.9;       g += vec2(cos(a), -cos(a)) * 6.1;
+  return g;
+}`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+vec2 rg = rippleGrad(vWPos.xz, uTime);
+vec3 nOff = vec3(-rg.x, 0.0, -rg.y) * 0.0042;
+normal = normalize(normal + (viewMatrix * vec4(nOff, 0.0)).xyz);`,
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `#include <opaque_fragment>
+{
+  vec3 Nw = normalize(vec3(-rg.x * 0.0042, 1.0, -rg.y * 0.0042));
+  vec3 V = normalize(cameraPosition - vWPos);
+  float fres = pow(1.0 - clamp(dot(V, Nw), 0.0, 1.0), 5.0);
+  vec3 skyCol = vec3(0.62, 0.80, 0.93);
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, skyCol, fres * 0.4);
+  gl_FragColor.a = mix(gl_FragColor.a, 0.85, fres);
+  vec3 R = reflect(-V, Nw);
+  float s = max(dot(R, uSunDir), 0.0);
+  float glint = pow(s, 900.0) * 4.0 + pow(s, 120.0) * 0.55 + pow(s, 12.0) * 0.12;
+  gl_FragColor.rgb += vec3(1.0, 0.93, 0.74) * glint;
+  gl_FragColor.a = max(gl_FragColor.a, min(1.0, glint));
+}`,
+      );
+  };
+  const water = new THREE.Mesh(waterGeo, waterMat);
   water.renderOrder = 2;
   scene.add(water);
   const waterPos = waterGeo.attributes.position as THREE.BufferAttribute;
@@ -81,25 +249,56 @@ export function buildWorld(scene: THREE.Scene): World {
   bed.position.y = -3;
   scene.add(bed);
 
-  // ---- banks ----
+  // ---- land: one big slab with a lake-shaped hole, plus a gently sloping, sandy shore ----
   const grass = new THREE.MeshLambertMaterial({ color: 0x5c9a3c });
-  const grassDark = new THREE.MeshLambertMaterial({ color: 0x4a8434 });
-  const bank = (w: number, d: number, x: number, z: number, mat = grass) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, 4, d), mat);
-    m.position.set(x, 0.3 - 2, z);
-    scene.add(m);
-  };
-  bank(400, 200, 0, 108); // near
-  bank(400, 150, 0, -130, grassDark); // far
-  bank(160, 63, 116, -23.5); // right
-  bank(160, 63, -116, -23.5); // left
+  const LAKE_N = 160;
+  const outline: { x: number; z: number }[] = [];
+  for (let k = 0; k < LAKE_N; k++) outline.push(lakeEdge((k / LAKE_N) * Math.PI * 2));
+  const landShape = new THREE.Shape();
+  landShape.moveTo(-700, 700);
+  landShape.lineTo(700, 700);
+  landShape.lineTo(700, -700);
+  landShape.lineTo(-700, -700);
+  landShape.closePath();
+  const hole = new THREE.Path();
+  outline.forEach((q, k) => (k ? hole.lineTo(q.x, -q.z) : hole.moveTo(q.x, -q.z)));
+  hole.closePath();
+  landShape.holes.push(hole);
+  const landGeo = new THREE.ExtrudeGeometry(landShape, { depth: 4, bevelEnabled: false });
+  landGeo.rotateX(-Math.PI / 2); // shape y -> world -z, extrusion -> world +y
+  const land = new THREE.Mesh(landGeo, grass);
+  land.position.y = 0.3 - 4;
+  scene.add(land);
+
+  // shore: from the lake edge (land height) sloping down to the bed over ~7 units
+  const SLOPE = 7;
+  const shorePos: number[] = [];
+  const shoreIdx: number[] = [];
+  const shoreCol: number[] = [];
+  for (let k = 0; k <= LAKE_N; k++) {
+    const th = ((k % LAKE_N) / LAKE_N) * Math.PI * 2;
+    const a = lakeEdge(th);
+    const b = lakeEdge(th, SLOPE);
+    shorePos.push(a.x, 0.32, a.z, b.x, -3, b.z);
+    shoreCol.push(0.72, 0.66, 0.42, 0.45, 0.42, 0.3); // sand at the waterline, muddy toward the bed
+    if (k < LAKE_N) {
+      const q = k * 2;
+      shoreIdx.push(q, q + 1, q + 2, q + 1, q + 3, q + 2);
+    }
+  }
+  const shoreGeo = new THREE.BufferGeometry();
+  shoreGeo.setAttribute("position", new THREE.Float32BufferAttribute(shorePos, 3));
+  shoreGeo.setAttribute("color", new THREE.Float32BufferAttribute(shoreCol, 3));
+  shoreGeo.setIndex(shoreIdx);
+  shoreGeo.computeVertexNormals();
+  scene.add(new THREE.Mesh(shoreGeo, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })));
 
   // far hills + mountains
   const hillMat = new THREE.MeshLambertMaterial({ color: 0x4f8a3a });
   for (let i = 0; i < 9; i++) {
     const h = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), hillMat);
     h.scale.set(between(18, 34), between(5, 11), between(12, 20));
-    h.position.set(between(-120, 120), 0, between(-95, -66));
+    h.position.set(between(-150, 150), 0, between(-135, -105));
     scene.add(h);
   }
   const mountMat = new THREE.MeshLambertMaterial({ color: 0x5d7f8f });
@@ -132,9 +331,19 @@ export function buildWorld(scene: THREE.Scene): World {
     g.rotation.y = rand() * 6;
     scene.add(g);
   };
-  for (let i = 0; i < 26; i++) addTree(between(-120, 120), between(-110, -58)); // far bank
-  for (let i = 0; i < 12; i++) addTree(-between(40, 110), between(-50, 4)); // left bank
-  for (let i = 0; i < 12; i++) addTree(between(40, 110), between(-50, 4)); // right bank
+  // trees ring the lake: scattered outside the shoreline, thicker toward the far side
+  for (let i = 0; i < 110; i++) {
+    const th = between(0, Math.PI * 2);
+    const e = lakeEdge(th);
+    const dx = e.x - LAKE.cx;
+    const dz = e.z - LAKE.cz;
+    const l = Math.hypot(dx, dz);
+    const out = between(3, 38);
+    const x = e.x + (dx / l) * out;
+    const z = e.z + (dz / l) * out;
+    if (z > -4 && Math.abs(x) < 14) continue; // keep the pier, the tank and the view in front clear
+    addTree(x, z);
+  }
   for (let i = 0; i < 18; i++) {
     const x = between(-90, 90);
     if (Math.abs(x) > 6) addTree(x, between(14, 70)); // behind the player
@@ -142,12 +351,11 @@ export function buildWorld(scene: THREE.Scene): World {
 
   // rocks along the shore
   const rockMat = new THREE.MeshLambertMaterial({ color: 0x8a8d88 });
-  for (let i = 0; i < 26; i++) {
+  for (let i = 0; i < 40; i++) {
     const r = new THREE.Mesh(new THREE.DodecahedronGeometry(between(0.4, 1.1), 0), rockMat);
-    const side = rand();
-    if (side < 0.4) r.position.set(between(-36, 36), 0.1, between(-56, -54));
-    else if (side < 0.7) r.position.set(36 + between(-1, 1), 0.1, between(-52, 6));
-    else r.position.set(-36 + between(-1, 1), 0.1, between(-52, 6));
+    const e = lakeEdge(between(0, Math.PI * 2), between(-0.5, 0.6));
+    if (e.z > 1 && Math.abs(e.x) < 6) continue; // not under the pier
+    r.position.set(e.x, 0.1, e.z);
     r.rotation.set(rand() * 3, rand() * 3, rand() * 3);
     scene.add(r);
   }
@@ -175,12 +383,10 @@ export function buildWorld(scene: THREE.Scene): World {
       }
     }
   };
-  for (let i = 0; i < 16; i++) addReeds(between(-35, 35), between(-55, -52));
-  for (let i = 0; i < 10; i++) addReeds(35.5, between(-50, 6));
-  for (let i = 0; i < 10; i++) addReeds(-35.5, between(-50, 6));
-  for (let i = 0; i < 9; i++) {
-    const x = between(-30, 30);
-    if (Math.abs(x) > 3) addReeds(x, 7.6);
+  for (let i = 0; i < 70; i++) {
+    const e = lakeEdge(between(0, Math.PI * 2), between(0.6, 1.8));
+    if (e.z > 0 && Math.abs(e.x) < 5) continue; // leave the water in front of the pier open
+    addReeds(e.x, e.z);
   }
 
   // ---- lily pads ----
@@ -192,7 +398,14 @@ export function buildWorld(scene: THREE.Scene): World {
     const pad = new THREE.Mesh(new THREE.CircleGeometry(r, 18, 0, Math.PI * 1.9), padMat);
     pad.rotation.x = -Math.PI / 2;
     pad.rotation.z = rand() * 6;
-    pad.position.set(between(-30, 30), 0.04, between(-48, -6));
+    let px = 0;
+    let pz = 0;
+    for (let tries = 0; tries < 30; tries++) {
+      px = between(-45, 45);
+      pz = between(-62, -6);
+      if (inLake(px, pz, 5)) break;
+    }
+    pad.position.set(px, 0.04, pz);
     scene.add(pad);
     pads.push(pad);
     if (rand() < 0.3) {
@@ -243,6 +456,18 @@ export function buildWorld(scene: THREE.Scene): World {
 
   return {
     update(t, dt) {
+      waterU.uTime.value = t;
+      for (const r of rays) {
+        (r.mesh.material as THREE.MeshBasicMaterial).opacity = r.base * (0.65 + 0.35 * Math.sin(t * r.sp + r.ph));
+      }
+      moteMat.opacity = 0.55 + 0.2 * Math.sin(t * 0.7);
+      for (let i = 0; i < MOTES; i++) {
+        motePos[i * 3] += Math.sin(t * 0.3 + moteSeed[i]) * dt * 0.12;
+        motePos[i * 3 + 1] += (Math.sin(t * 0.5 + moteSeed[i] * 2) * 0.05 + 0.02) * dt;
+        motePos[i * 3 + 2] += Math.cos(t * 0.25 + moteSeed[i]) * dt * 0.1;
+        if (motePos[i * 3 + 1] > 5.2) motePos[i * 3 + 1] = 0.3;
+      }
+      moteGeo.attributes.position.needsUpdate = true;
       for (let i = 0; i < waterPos.count; i++) {
         waterPos.setY(i, waveH(waterPos.getX(i), waterPos.getZ(i), t));
       }
