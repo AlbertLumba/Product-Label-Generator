@@ -1,0 +1,121 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Rarity {
+  COMMON
+  UNCOMMON
+  RARE
+  EPIC
+  LEGENDARY
+  JUNK
+}
+
+enum UpgradeKind {
+  ROD  // value = reel speed multiplier
+  LINE // value = line strength multiplier (higher = harder to snap)
+  BAIT // value = bite chance multiplier
+  TANK // value = aquarium capacity (number of fish it can hold)
+}
+
+// ─────────────────────────────────────────────
+// CATALOG (seeded, read-only for players)
+// ─────────────────────────────────────────────
+
+model Species {
+  id          String @id // slug, matches app/fishing/species.ts (e.g. "ranchu")
+  name        String
+  rarity      Rarity
+  minKg       Float
+  maxKg       Float
+  baseValue   Int    // coins when sold at average weight
+  description String
+
+  records  SpeciesRecord[]
+  aquarium AquariumFish[]
+
+  @@map("species")
+}
+
+/// One row per upgrade tier. Tier 1 is what every player starts with (cost 0).
+model Upgrade {
+  kind        UpgradeKind
+  tier        Int
+  name        String
+  cost        Int
+  value       Float
+  description String
+
+  owned PlayerUpgrade[]
+
+  @@id([kind, tier])
+  @@map("upgrades")
+}
+
+// ─────────────────────────────────────────────
+// PLAYER PROGRESS
+// ─────────────────────────────────────────────
+
+model Player {
+  id        String   @id @default(cuid())
+  authId    String?  @unique // Supabase auth.users id (null = legacy/guest row)
+  name      String   @default("Angler")
+  coins     Int      @default(0)
+  xp        Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  upgrades PlayerUpgrade[]
+  records  SpeciesRecord[]
+  aquarium AquariumFish[]
+
+  @@map("players")
+}
+
+/// The player's current tier for each upgrade kind.
+model PlayerUpgrade {
+  playerId String
+  kind     UpgradeKind
+  tier     Int         @default(1)
+
+  player  Player  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  upgrade Upgrade @relation(fields: [kind, tier], references: [kind, tier])
+
+  @@id([playerId, kind])
+  @@map("player_upgrades")
+}
+
+/// Journal entry: lifetime stats per species (kept even after a fish is sold/released).
+model SpeciesRecord {
+  playerId       String
+  speciesId      String
+  count          Int      @default(0)
+  bestKg         Float    @default(0)
+  firstCaughtAt  DateTime @default(now())
+
+  player  Player  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  species Species @relation(fields: [speciesId], references: [id])
+
+  @@id([playerId, speciesId])
+  @@map("species_records")
+}
+
+/// A fish the player chose to keep in their aquarium. Capacity comes from the TANK upgrade.
+model AquariumFish {
+  id        String   @id @default(cuid())
+  playerId  String
+  speciesId String
+  kg        Float
+  caughtAt  DateTime @default(now())
+
+  player  Player  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  species Species @relation(fields: [speciesId], references: [id])
+
+  @@index([playerId])
+  @@map("aquarium_fish")
+}

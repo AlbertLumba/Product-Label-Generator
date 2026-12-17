@@ -1,0 +1,2712 @@
+// app/page.tsx
+"use client";
+
+import { useEffect, useRef, useState, useCallback, type CSSProperties, type ReactNode } from "react";
+import * as THREE from "three";
+
+type Phase = "intro" | "running" | "dead";
+
+const LANE_W = 2.8;
+const LANE_X = [-LANE_W, 0, LANE_W];
+const VIEW = 110;
+const PLAYER_Z = 0;
+const BASE_SPEED = 20;
+const MAX_SPEED = 46;
+const GRAVITY = 55;
+const JUMP_V = 17;
+const SLIDE_TIME = 0.6;
+const LANE_LERP = 14;
+const NIGHT_EVERY = 700;
+const BOSS_METER = 3000; // boss appears every 3000m (was 1000m)
+const BOSS_Z = 22;
+const BOSS_CHASE_Z = 20;
+const RAGE_DURATION = 3.5;
+const INVULN_TIME = 1.6;
+const THROW_WARN_TIME = 1.25;
+const THROW_STAGGER = 0.75;
+const THROW_FLIGHT = 0.95;
+const THROW_LANE_Z = PLAYER_Z - 3.5;
+const LUNGE_TIME = 0.7;
+const COUNTDOWN_STEP = 0.7;
+const COUNTDOWN_TOTAL = COUNTDOWN_STEP * 3;
+
+const BOSS_MAX_HP = 4;        // boss never needs more than 4 bites
+const BOSS_FIGHT_TIME = 40;   // seconds before Mega-Rex gives up and retreats
+
+// Camera poses
+const CAM_NORMAL = { x: 0, y: 5.5, z: 9, lookX: 0, lookY: 1.5, lookZ: -8, fov: 60 };
+// Boss fight poses (all back-right of the boss; blended per boss state)
+const CAM_POSES = {
+  chase: { x: 15, y: 8.5, z: 30, lookX: -2, lookY: 2.5, lookZ: 0, fov: 62 },   // over-the-shoulder run
+  warn: { x: 13, y: 10.5, z: 31, lookX: -1.5, lookY: 1.5, lookZ: -4, fov: 66 }, // higher: read the rock zones
+  bite: { x: 16, y: 4.5, z: 14, lookX: -1, lookY: 2.2, lookZ: 5, fov: 56 },     // low side cinematic for the lunge
+  dying: { x: 19, y: 7, z: 28, lookX: -1, lookY: 4, lookZ: 18, fov: 58 },       // pull back on the kill
+};
+
+type ObKind = "cactus_small" | "cactus_tall" | "rock" | "ptero_low" | "ptero_high" | "pit" | "spike" | "pillar";
+type EnemyKind = "raptor" | "bat" | "snake";
+type PowerKind = "shield" | "magnet" | "slowmo";
+
+type Obstacle = { group: THREE.Group; z: number; lane: number; kind: ObKind; hit: boolean; wingL?: THREE.Mesh; wingR?: THREE.Mesh };
+type Enemy = { group: THREE.Group; z: number; lane: number; targetLane: number; locked: boolean; kind: EnemyKind; hit: boolean; hp: number; baseY: number; phase: number; dead: boolean; laneStrip: THREE.Mesh };
+type Meat = { group: THREE.Group; z: number; lane: number; taken: boolean };
+type PowerUp = { group: THREE.Group; z: number; lane: number; kind: PowerKind; taken: boolean };
+
+type ThrowWarning = {
+  group: THREE.Group;
+  base: THREE.Mesh; fill: THREE.Mesh; frame: THREE.Mesh[]; icon: THREE.Group;
+  lane: number; x: number; z: number;
+  timer: number; total: number; tick: number; audible: boolean;
+  startDelay: number; started: boolean;
+};
+
+type Treasure = {
+  group: THREE.Group;
+  lane: number; x: number; y: number; z: number;
+  startZ: number; startY: number;
+  t: number;
+  duration: number;
+  damageResolved: boolean;
+  landed: boolean;
+  fadeT: number;
+};
+
+type BossState = "idle" | "windup" | "throwing" | "snapWarn" | "snapStrike" | "staggered" | "dying" | "dead";
+type Boss = {
+  group: THREE.Group;
+  head: THREE.Group;
+  snout: THREE.Group;
+  tail: THREE.Group;
+  throwArm: THREE.Group;
+  lungeRing: THREE.Mesh;
+  hp: number; maxHp: number;
+  state: BossState;
+  stateTimer: number;
+  round: number;
+  maxRound: number;
+  staggerTimer: number;
+  dyingTimer: number;
+  chaseZ: number;
+  legL?: THREE.Group; legR?: THREE.Group;
+  biting: boolean;
+  fightT: number;
+  snapsLeft: number; snapLane: number; snapTotal: number; snapResolved: boolean;
+  snapZone?: THREE.Mesh;
+};
+
+type Hud = {
+  score: number; best: number; lives: number; night: boolean; rage: number;
+  shield: number; magnet: number; slowmo: number;
+  bossHp: number; bossMaxHp: number; bossActive: boolean; bossRound: number;
+  bossState: "" | BossState;
+  bossTime: number;
+  bossProgress: number;
+  milestoneProgress: number;
+  invuln: number;
+  dangerLanes: boolean[];
+  lane: number;
+  countdown: number;
+  bossesDefeated: number;
+  biteAnimating: boolean;
+};
+
+const INITIAL_HUD: Hud = {
+  score: 0, best: 0, lives: 3, night: false, rage: 0,
+  shield: 0, magnet: 0, slowmo: 0,
+  bossHp: 0, bossMaxHp: 2, bossActive: false, bossRound: 0,
+  bossState: "",
+  bossTime: 0,
+  bossProgress: 0,
+  milestoneProgress: 0,
+  invuln: 0,
+  dangerLanes: [false, false, false],
+  lane: 1,
+  countdown: 3,
+  bossesDefeated: 0,
+  biteAnimating: false,
+};
+
+type Palette = {
+  sky: number; horizon: number;
+  ground: number; groundShadow: number;
+  fg: number;
+  accentGreen: number; accentRed: number; accentBlue: number;
+  accentYellow: number; accentPurple: number; accentOrange: number;
+  accentBrown: number;
+  dark: number; light: number;
+  sand: number; sandLight: number;
+  croc: number; crocDark: number; crocBelly: number;
+  gold: number; goldDark: number;
+};
+
+const DAY: Palette = {
+  sky: 0xf7d99c, horizon: 0xffe7b8,
+  ground: 0xe6c88a, groundShadow: 0xc9a86a,
+  fg: 0x3a2810,
+  accentGreen: 0x4a7c2e, accentRed: 0xd63c1c, accentBlue: 0x1976d2,
+  accentYellow: 0xf5b400, accentPurple: 0x8e5a9a, accentOrange: 0xe8702c,
+  accentBrown: 0x8b5a2b, dark: 0x2a1a08, light: 0xfff4dc,
+  sand: 0xd9b87a, sandLight: 0xf0dba8,
+  croc: 0x5a8a3a, crocDark: 0x2e5018, crocBelly: 0xc8e0a0,
+  gold: 0xffc107, goldDark: 0xb8860b,
+};
+
+const NIGHT: Palette = {
+  sky: 0x1a1a30, horizon: 0x3a3050,
+  ground: 0x3a3226, groundShadow: 0x2a2418,
+  fg: 0xf0e6d0,
+  accentGreen: 0x6a9a4a, accentRed: 0xff5a3a, accentBlue: 0x42a5f5,
+  accentYellow: 0xffeb3b, accentPurple: 0xc090c8, accentOrange: 0xff9838,
+  accentBrown: 0xa07040, dark: 0x14100a, light: 0xd8c8a8,
+  sand: 0x4a4030, sandLight: 0x5a5040,
+  croc: 0x8ab85a, crocDark: 0x3e6018, crocBelly: 0xd8e8a8,
+  gold: 0xffd54f, goldDark: 0xd4a017,
+};
+
+// ============================================================
+// UI HELPERS
+// ============================================================
+const FONT = "'Courier New', monospace";
+
+const lightPanel: CSSProperties = {
+  background: "#fff4dc",
+  border: "2px solid #3a2810",
+  boxShadow: "6px 6px 0 #3a2810",
+  color: "#3a2810",
+  fontFamily: FONT,
+};
+
+const btnStyle = (bg: string, shadow = "#3a2810"): CSSProperties => ({
+  background: bg,
+  border: "2px solid #3a2810",
+  boxShadow: `4px 4px 0 ${shadow}`,
+  color: "#fff4dc",
+  fontFamily: FONT,
+});
+
+const GLOBAL_CSS = `
+  body { margin: 0; overflow: hidden; }
+  canvas { display: block; }
+  @keyframes ragePulse {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.08); opacity: 0.85; }
+  }
+  @keyframes hintFade { 0%, 75% { opacity: 1; } 100% { opacity: 0; } }
+  @keyframes countPop {
+    0% { transform: scale(2.2); opacity: 0; }
+    25% { transform: scale(1); opacity: 1; }
+    100% { transform: scale(0.85); opacity: 0.9; }
+  }
+  @keyframes heartBreak {
+    0% { transform: scale(1.7) rotate(-14deg); color: #d63c1c; opacity: 1; }
+    100% { transform: scale(1) rotate(0); opacity: 0.25; }
+  }
+  @keyframes lowHp { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
+  @keyframes floaty { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+  @keyframes popIn { 0% { transform: scale(0.85); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+  .heart-lost { animation: heartBreak 0.5s ease-out; }
+`;
+
+function Key({ children }: { children: ReactNode }) {
+  return (
+    <kbd
+      className="inline-flex items-center justify-center min-w-[1.75rem] h-7 px-2 mx-0.5 text-[11px] font-black"
+      style={{
+        background: "#fff4dc",
+        border: "2px solid #3a2810",
+        boxShadow: "2px 2px 0 #3a2810",
+        color: "#3a2810",
+        fontFamily: FONT,
+      }}
+    >
+      {children}
+    </kbd>
+  );
+}
+
+// ============================================================
+// AUDIO
+// ============================================================
+let audioCtx: AudioContext | null = null;
+let muted = false;
+const isMuted = () => muted;
+const setMutedFlag = (v: boolean) => { muted = v; };
+
+function ac(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)(); } catch { return null; }
+  }
+  return audioCtx;
+}
+function beep(freq: number, dur: number, type: OscillatorType = "square", vol = 0.08) {
+  if (muted) return;
+  const c = ac(); if (!c) return;
+  if (c.state === "suspended") c.resume();
+  const o = c.createOscillator(); const g = c.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, c.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + dur);
+  o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime + dur);
+}
+function sweep(f1: number, f2: number, dur: number, type: OscillatorType = "square", vol = 0.08) {
+  if (muted) return;
+  const c = ac(); if (!c) return;
+  if (c.state === "suspended") c.resume();
+  const o = c.createOscillator(); const g = c.createGain();
+  o.type = type; o.frequency.setValueAtTime(f1, c.currentTime);
+  o.frequency.exponentialRampToValueAtTime(Math.max(f2, 20), c.currentTime + dur);
+  g.gain.setValueAtTime(vol, c.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + dur);
+  o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime + dur);
+}
+function noiseBurst(dur: number, vol = 0.12) {
+  if (muted) return;
+  const c = ac(); if (!c) return;
+  if (c.state === "suspended") c.resume();
+  const bufSize = Math.floor(c.sampleRate * dur);
+  const buf = c.createBuffer(1, bufSize, c.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+  const src = c.createBufferSource(); src.buffer = buf;
+  const g = c.createGain(); g.gain.value = vol;
+  src.connect(g).connect(c.destination); src.start();
+}
+const sfx = {
+  jump: () => beep(440, 0.08, "square", 0.05),
+  doubleJump: () => beep(660, 0.08, "square", 0.05),
+  meat: () => { beep(523, 0.06, "square", 0.07); setTimeout(() => beep(659, 0.06, "square", 0.07), 60); setTimeout(() => beep(784, 0.10, "square", 0.07), 120); },
+  rage: () => { sweep(200, 800, 0.4, "sawtooth", 0.08); setTimeout(() => sweep(800, 200, 0.3, "sawtooth", 0.06), 400); },
+  rageTick: (n: number) => beep(700 + n * 200, 0.09, "square", 0.08),
+  rageEnd: () => sweep(600, 200, 0.3, "square", 0.06),
+  hit: () => { noiseBurst(0.15, 0.15); sweep(160, 60, 0.2, "sawtooth", 0.10); },
+  death: () => { beep(523, 0.12, "square", 0.10); setTimeout(() => beep(392, 0.12, "square", 0.10), 140); setTimeout(() => beep(262, 0.20, "square", 0.10), 280); setTimeout(() => beep(196, 0.30, "square", 0.10), 480); },
+  shield: () => sweep(400, 900, 0.3, "triangle", 0.07),
+  magnet: () => sweep(600, 1200, 0.3, "sine", 0.07),
+  slowmo: () => sweep(1000, 300, 0.4, "sine", 0.07),
+  bossSpawn: () => { sweep(80, 300, 0.8, "sawtooth", 0.10); setTimeout(() => noiseBurst(0.5, 0.15), 200); },
+  bossRoar: () => { sweep(80, 200, 0.7, "sawtooth", 0.12); noiseBurst(0.6, 0.10); },
+  throwLaunch: () => { sweep(300, 900, 0.3, "triangle", 0.10); },
+  throwLand: () => { noiseBurst(0.2, 0.15); beep(100, 0.15, "sawtooth", 0.10); },
+  coinClink: () => { beep(1600, 0.05, "square", 0.06); setTimeout(() => beep(2200, 0.08, "square", 0.05), 40); },
+  bossHit: () => { noiseBurst(0.12, 0.18); beep(180, 0.15, "sawtooth", 0.10); },
+  bossDie: () => { sweep(400, 60, 1.2, "sawtooth", 0.12); noiseBurst(1.0, 0.15); },
+  milestone: () => beep(1000, 0.05, "sine", 0.04),
+  warn: (p: number) => beep(520 + p * 380, 0.07, "square", 0.07),
+  tick: () => beep(600, 0.08, "square", 0.06),
+  go: () => beep(1000, 0.25, "square", 0.08),
+  pause: () => beep(320, 0.07, "triangle", 0.05),
+  biteSnap: () => { noiseBurst(0.1, 0.22); sweep(200, 60, 0.2, "sawtooth", 0.14); },
+  bossStagger: () => { sweep(400, 100, 0.6, "sawtooth", 0.10); },
+  bossDefeated: () => { sweep(1200, 400, 0.4, "square", 0.10); setTimeout(() => sweep(400, 1200, 0.5, "square", 0.10), 200); },
+  lunge: () => sweep(150, 500, 0.3, "sawtooth", 0.10),
+  spin: () => sweep(200, 600, 0.2, "triangle", 0.08),
+};
+
+// ============================================================
+// MAIN
+// ============================================================
+export default function Home() {
+  const [mounted, setMounted] = useState(false);
+  const [phase, setPhase] = useState<Phase>("intro");
+  const [paused, setPaused] = useState(false);
+  const [muted, setMutedState] = useState(false);
+  const [hud, setHud] = useState<Hud>(INITIAL_HUD);
+  const [leaderboard, setLeaderboard] = useState<{ score: number; date: string }[]>([]);
+  const [newHigh, setNewHigh] = useState(false);
+  const [finalScore, setFinalScore] = useState(0);
+
+  const mountRef = useRef<HTMLDivElement>(null);
+  const floatRef = useRef<HTMLDivElement>(null);
+  const flashRef = useRef<HTMLDivElement>(null);
+  const gameRef = useRef<any>(null);
+  const teardownRef = useRef<(() => void) | null>(null);
+  const deadAtRef = useRef(0);
+
+  useEffect(() => { setMounted(true); }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const raw = localStorage.getItem("dino3d-scores");
+      const scores = raw ? JSON.parse(raw) : [];
+      setLeaderboard(scores);
+      setHud((h) => ({ ...h, best: scores.length ? scores[0].score : 0 }));
+      const m = localStorage.getItem("dino3d-muted") === "1";
+      setMutedFlag(m);
+      setMutedState(m);
+    } catch {}
+  }, []);
+
+  const pushScore = useCallback((score: number) => {
+    if (typeof window === "undefined") return;
+    setFinalScore(score);
+    try {
+      const raw = localStorage.getItem("dino3d-scores");
+      const scores = raw ? JSON.parse(raw) : [];
+      const prevBest = scores.reduce((m: number, s: any) => Math.max(m, s.score), 0);
+      const date = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
+      scores.push({ score, date });
+      scores.sort((a: any, b: any) => b.score - a.score);
+      const top5 = scores.slice(0, 5);
+      localStorage.setItem("dino3d-scores", JSON.stringify(top5));
+      setLeaderboard(top5);
+      setNewHigh(score > prevBest);
+      if (top5.length > 0) setHud((h) => ({ ...h, best: top5[0].score }));
+    } catch {}
+  }, []);
+
+  const buildScene = useCallback(() => {
+    if (!mountRef.current) return;
+
+    const active: Palette = { ...DAY };
+    const target: Palette = { ...DAY };
+    let paletteLerp = 1;
+
+    // Camera lerp state — 0 = normal, 1 = boss POV
+    let camBossMix = 0;
+    let camBossTarget = 0;
+    const bossPose = { ...CAM_POSES.chase };
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(active.sky);
+    scene.fog = new THREE.Fog(active.horizon, 40, VIEW);
+
+    const camera = new THREE.PerspectiveCamera(CAM_NORMAL.fov, mountRef.current.clientWidth / mountRef.current.clientHeight, 0.1, 300);
+    camera.position.set(CAM_NORMAL.x, CAM_NORMAL.y, CAM_NORMAL.z);
+    camera.lookAt(CAM_NORMAL.lookX, CAM_NORMAL.lookY, CAM_NORMAL.lookZ);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(mountRef.current.clientWidth, mountRef.current.clientHeight);
+    mountRef.current.appendChild(renderer.domElement);
+    scene.add(new THREE.AmbientLight(0xffffff, 1));
+
+    const trackedMats: { mat: THREE.MeshBasicMaterial; slot: keyof Palette }[] = [];
+    const newMat = (slot: keyof Palette, opts: any = {}) => {
+      const m = new THREE.MeshBasicMaterial({ color: active[slot], ...opts });
+      trackedMats.push({ mat: m, slot });
+      return m;
+    };
+
+    // Sky
+    const skyTop = new THREE.Mesh(new THREE.PlaneGeometry(200, 60), newMat("sky"));
+    skyTop.position.set(0, 40, -60); scene.add(skyTop);
+    const skyHorizon = new THREE.Mesh(new THREE.PlaneGeometry(200, 20), newMat("horizon"));
+    skyHorizon.position.set(0, 6, -60); scene.add(skyHorizon);
+
+    // Sun
+    const sun = new THREE.Mesh(new THREE.CircleGeometry(6, 32), new THREE.MeshBasicMaterial({ color: 0xffe066 }));
+    sun.position.set(-35, 28, -70); scene.add(sun);
+    const sunGlow = new THREE.Mesh(new THREE.CircleGeometry(10, 32), new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.25 }));
+    sunGlow.position.set(-35, 28, -71); scene.add(sunGlow);
+
+    // Dunes
+    const duneMat = newMat("sand");
+    for (let i = 0; i < 6; i++) {
+      const w = 20 + Math.random() * 30, h = 3 + Math.random() * 4;
+      const dune = new THREE.Mesh(new THREE.BoxGeometry(w, h, 2), duneMat);
+      dune.position.set((i - 3) * 35 + (Math.random() - 0.5) * 10, h / 2, -95 + Math.random() * 5);
+      scene.add(dune);
+    }
+
+    // Ground
+    const groundGeo = new THREE.PlaneGeometry(50, VIEW * 2);
+    groundGeo.rotateX(-Math.PI / 2);
+    const groundMat = new THREE.MeshBasicMaterial({ color: active.ground });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.position.set(0, 0, -VIEW / 2); scene.add(ground);
+
+    // Lane strips
+    const laneMat = newMat("groundShadow", {
+      opacity: 0.2, transparent: true, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    });
+    LANE_X.forEach((x) => {
+      const strip = new THREE.Mesh(new THREE.PlaneGeometry(LANE_W - 0.16, VIEW * 2), laneMat);
+      strip.rotation.x = -Math.PI / 2;
+      strip.position.set(x, 0.006, -VIEW / 2);
+      scene.add(strip);
+    });
+
+    // Ripples
+    const rippleMat = new THREE.MeshBasicMaterial({ color: active.groundShadow });
+    const rippleGroups: THREE.Group[] = [];
+    for (let row = 0; row < 4; row++) {
+      const grp = new THREE.Group();
+      for (let i = 0; i < 20; i++) {
+        const w = 0.6 + Math.random() * 1.2;
+        const line = new THREE.Mesh(new THREE.PlaneGeometry(w, 0.08), rippleMat);
+        line.rotation.x = -Math.PI / 2;
+        line.position.set(-18 + Math.random() * 36, 0.02 + row * 0.001, -i * 5 - row * 1.2);
+        grp.add(line);
+      }
+      scene.add(grp); rippleGroups.push(grp);
+    }
+
+    // Side props
+    const sideProps: THREE.Group[] = [];
+    const rockMat = newMat("accentBrown");
+    const bushMat = newMat("accentBrown");
+    const tumbleMat = newMat("accentBrown");
+    for (let i = 0; i < 20; i++) {
+      const grp = new THREE.Group();
+      const side = i % 2 === 0 ? -1 : 1;
+      const kind = Math.random();
+      if (kind < 0.4) {
+        const rock = new THREE.Mesh(new THREE.BoxGeometry(1 + Math.random(), 0.6 + Math.random() * 0.5, 1), rockMat);
+        rock.position.y = 0.4; grp.add(rock);
+      } else if (kind < 0.75) {
+        const stem = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.8, 0.1), bushMat);
+        stem.position.y = 0.4; grp.add(stem);
+        for (let j = 0; j < 4; j++) {
+          const branch = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.5, 0.06), bushMat);
+          branch.position.set((Math.random() - 0.5) * 0.4, 0.7 + Math.random() * 0.2, (Math.random() - 0.5) * 0.4);
+          branch.rotation.z = (Math.random() - 0.5) * 0.8; grp.add(branch);
+        }
+      } else {
+        for (let j = 0; j < 5; j++) {
+          const tw = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.4, 0.1), tumbleMat);
+          tw.position.set((Math.random() - 0.5) * 0.5, 0.4 + Math.random() * 0.3, (Math.random() - 0.5) * 0.5);
+          tw.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3); grp.add(tw);
+        }
+      }
+      grp.position.set(side * (LANE_W * 2.5 + Math.random() * 4), 0, -20 - i * 6);
+      grp.userData.side = side;
+      scene.add(grp); sideProps.push(grp);
+    }
+
+    // Lane dashes
+    const dashGroups: THREE.Group[] = [];
+    const dashMat = newMat("fg", {
+      opacity: 0.35, transparent: true,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    });
+    for (let l = 0; l < 2; l++) {
+      const x = l === 0 ? -LANE_W / 2 : LANE_W / 2;
+      const grp = new THREE.Group();
+      for (let i = 0; i < 12; i++) {
+        const d = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 2.2), dashMat);
+        d.rotation.x = -Math.PI / 2;
+        d.position.set(x, 0.01, -i * 10);
+        grp.add(d);
+      }
+      scene.add(grp); dashGroups.push(grp);
+    }
+
+    // Clouds
+    const cloudGroups: THREE.Group[] = [];
+    const cloudMat = newMat("sandLight", { opacity: 0.75, transparent: true });
+    for (let i = 0; i < 8; i++) {
+      const g = new THREE.Group();
+      const puff = 2 + Math.random() * 3;
+      for (let j = 0; j < 3; j++) {
+        const box = new THREE.Mesh(new THREE.BoxGeometry(puff * (0.6 + Math.random() * 0.6), puff * 0.4, 0.4), cloudMat);
+        box.position.set(j * puff * 0.8 - puff, Math.random() * 0.4, 0);
+        g.add(box);
+      }
+      g.position.set((Math.random() - 0.5) * 40, 8 + Math.random() * 8, -20 - Math.random() * 60);
+      scene.add(g); cloudGroups.push(g);
+    }
+
+    // ============================================================
+    // CROCODILE
+    // ============================================================
+    const croc = new THREE.Group();
+    const crocMat = newMat("croc");
+    const crocDark = newMat("crocDark");
+    const crocBelly = newMat("crocBelly");
+    const crocEye = newMat("fg");
+    const toothMat = newMat("light");
+
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.7, 1.6), crocMat);
+    body.position.y = 0.65; croc.add(body);
+
+    for (let i = 0; i < 5; i++) {
+      const spike = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.3, 0.14), crocDark);
+      spike.position.set(0, 1.05, 0.6 - i * 0.35);
+      croc.add(spike);
+    }
+
+    const belly = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.15, 1.5), crocBelly);
+    belly.position.set(0, 0.35, 0); croc.add(belly);
+
+    const snoutGroup = new THREE.Group();
+    snoutGroup.position.set(0, 0.95, -0.85);
+    croc.add(snoutGroup);
+    snoutGroup.name = "snout";
+
+    const snoutBase = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.4, 0.9), crocMat);
+    snoutBase.position.z = -0.35;
+    snoutGroup.add(snoutBase);
+    const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.22, 0.85), crocBelly);
+    jaw.position.set(0, -0.28, -0.35);
+    snoutGroup.add(jaw);
+    jaw.name = "jaw";
+    for (let i = 0; i < 4; i++) {
+      const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 0.08), toothMat);
+      tooth.position.set(-0.18 + i * 0.12, -0.15, -0.5 + i * 0.05);
+      snoutGroup.add(tooth);
+    }
+    const eyeL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.08), crocEye);
+    eyeL.position.set(-0.2, 0.25, 0.05); snoutGroup.add(eyeL);
+    const eyeR = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.08), crocEye);
+    eyeR.position.set(0.2, 0.25, 0.05); snoutGroup.add(eyeR);
+
+    const legGeo = new THREE.BoxGeometry(0.22, 0.5, 0.22);
+    const legFL = new THREE.Mesh(legGeo, crocDark); legFL.position.set(-0.45, 0.25, -0.5); croc.add(legFL);
+    const legFR = new THREE.Mesh(legGeo, crocDark); legFR.position.set(0.45, 0.25, -0.5); croc.add(legFR);
+    const legBL = new THREE.Mesh(legGeo, crocDark); legBL.position.set(-0.45, 0.25, 0.5); legBL.name = "legBL"; croc.add(legBL);
+    const legBR = new THREE.Mesh(legGeo, crocDark); legBR.position.set(0.45, 0.25, 0.5); legBR.name = "legBR"; croc.add(legBR);
+
+    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.4, 1.8), crocDark);
+    tail.position.set(0, 0.65, 1.6); croc.add(tail);
+    const tailTip = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.25, 0.9), crocMat);
+    tailTip.position.set(0, 0.6, 2.4); croc.add(tailTip);
+
+    scene.add(croc);
+
+    const crocShadow = new THREE.Mesh(
+      new THREE.CircleGeometry(1.2, 20),
+      new THREE.MeshBasicMaterial({
+        color: 0x000000, transparent: true, opacity: 0.22, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+      })
+    );
+    crocShadow.rotation.x = -Math.PI / 2;
+    crocShadow.position.set(0, 0.03, 0);
+    scene.add(crocShadow);
+
+    const rageRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.8, 2.6, 32),
+      new THREE.MeshBasicMaterial({ color: 0xff2a3a, transparent: true, opacity: 0, side: THREE.DoubleSide })
+    );
+    rageRing.rotation.x = -Math.PI / 2; rageRing.position.y = 0.05;
+    croc.add(rageRing);
+
+    const rageTimerRing = new THREE.Mesh(
+      new THREE.RingGeometry(2.8, 3.0, 40),
+      new THREE.MeshBasicMaterial({ color: 0xffc107, transparent: true, opacity: 0, side: THREE.DoubleSide })
+    );
+    rageTimerRing.rotation.x = -Math.PI / 2; rageTimerRing.position.y = 0.06;
+    croc.add(rageTimerRing);
+
+    const shieldBubble = new THREE.Mesh(
+      new THREE.SphereGeometry(2.6, 20, 16),
+      new THREE.MeshBasicMaterial({ color: 0x42a5f5, transparent: true, opacity: 0, wireframe: true })
+    );
+    shieldBubble.name = "shield"; shieldBubble.position.y = 1;
+    croc.add(shieldBubble);
+
+    // ============================================================
+    // STATE
+    // ============================================================
+    const state: any = {
+      scene, camera, renderer, croc, crocShadow, rageRing, rageTimerRing, shieldBubble,
+      ground, groundMat, dashGroups, cloudGroups, rippleGroups, sideProps,
+      obstacles: [] as Obstacle[],
+      enemies: [] as Enemy[],
+      meats: [] as Meat[],
+      powers: [] as PowerUp[],
+      treasures: [] as Treasure[],
+      warnings: [] as ThrowWarning[],
+      particles: [] as any[],
+      boss: null as Boss | null,
+      bossSpawnAt: BOSS_METER,
+      bossesDefeated: 0,
+      targetLane: 1,
+      y: 0, vy: 0, onGround: true, jumpsLeft: 2,
+      sliding: 0,
+      rage: 0,
+      rageWarnStage: 0,
+      shieldTimer: 0, magnetTimer: 0, slowmoTimer: 0,
+      hitFlash: 0,
+      invuln: 0,
+      paused: false,
+      countdown: COUNTDOWN_TOTAL,
+      speed: BASE_SPEED,
+      distance: 0,
+      lives: 3,
+      night: false,
+      running: true,
+      lastMilestone: 0,
+      keys: {} as Record<string, boolean>,
+      clock: new THREE.Clock(),
+      raf: 0,
+      _lastHud: 0,
+      shake: 0,
+      lungeAnim: 0,
+      lungeTargetX: 0,
+      biteAnim: 0,
+      spinAnim: 0,
+      getCamMix: () => camBossMix,
+      active, target,
+      trackedMats,
+      lerpPalette: () => {
+        const k = 1 - paletteLerp;
+        (Object.keys(DAY) as (keyof Palette)[]).forEach((key) => {
+          const a = active[key], b = target[key];
+          const ar = (a >> 16) & 0xff, ag = (a >> 8) & 0xff, ab = a & 0xff;
+          const br = (b >> 16) & 0xff, bg = (b >> 8) & 0xff, bb = b & 0xff;
+          const nr = Math.round(ar + (br - ar) * k);
+          const ng = Math.round(ag + (bg - ag) * k);
+          const nb = Math.round(ab + (bb - ab) * k);
+          active[key] = (nr << 16) | (ng << 8) | nb;
+        });
+        trackedMats.forEach(({ mat, slot }) => mat.color.setHex(active[slot]));
+        groundMat.color.setHex(active.ground);
+        (scene.background as THREE.Color).setHex(active.sky);
+        (scene.fog as THREE.Fog).color.setHex(active.horizon);
+      },
+      spawnTimers: { obstacle: 1.2, meat: 6, enemy: 8, power: 14 },
+      floatTexts: [] as any[],
+      dustTimer: 0,
+    };
+    gameRef.current = state;
+
+    // ============================================================
+    // PARTICLES
+    // ============================================================
+    function spawnParticles(g: any, x: number, y: number, z: number, count: number, colorHex: number, opts: { speed?: number; size?: number; life?: number; gravity?: number } = {}) {
+      const { speed = 4, size = 0.2, life = 0.6, gravity = 12 } = opts;
+      for (let i = 0; i < count; i++) {
+        const mat = new THREE.MeshBasicMaterial({ color: colorHex });
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size), mat);
+        mesh.position.set(x, y, z);
+        g.scene.add(mesh);
+        const angle = Math.random() * Math.PI * 2;
+        const upAngle = Math.random() * Math.PI - Math.PI / 2;
+        const sp = speed * (0.4 + Math.random() * 0.8);
+        g.particles.push({
+          mesh,
+          vx: Math.cos(angle) * Math.cos(upAngle) * sp,
+          vy: Math.sin(upAngle) * sp + 1,
+          vz: Math.sin(angle) * Math.cos(upAngle) * sp,
+          life: life * (0.7 + Math.random() * 0.6),
+          maxLife: life,
+          spin: (Math.random() - 0.5) * 12,
+          gravity,
+        });
+      }
+    }
+    function spawnDust(g: any, x: number, y: number, z: number, count = 3, opts: { color?: number; spread?: number; size?: number } = {}) {
+      const { color, spread = 0.6, size = 0.14 } = opts;
+      const dustColor = color ?? (g.rage > 0 ? 0xff5a3a : g.active.sandLight);
+      for (let i = 0; i < count; i++) {
+        const mat = new THREE.MeshBasicMaterial({ color: dustColor, transparent: true, opacity: 0.85 });
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size), mat);
+        mesh.position.set(x + (Math.random() - 0.5) * spread, y + Math.random() * 0.1, z + (Math.random() - 0.5) * spread);
+        g.scene.add(mesh);
+        g.particles.push({
+          mesh, vx: (Math.random() - 0.5) * 1.2, vy: 0.6 + Math.random() * 0.8, vz: 1.2 + Math.random() * 1.5,
+          life: 0.5 + Math.random() * 0.4, maxLife: 0.9, spin: (Math.random() - 0.5) * 4, gravity: 2, isDust: true,
+        });
+      }
+    }
+    function spawnFloatText(g: any, text: string, colorHex = 0x1a1a1a) {
+      if (!floatRef.current) return;
+      const el = document.createElement("div");
+      el.textContent = text;
+      const baseTop = 34 + (g.floatTexts.length % 3) * 7;
+      el.style.position = "absolute"; el.style.left = "50%"; el.style.top = `${baseTop}%`;
+      el.style.transform = "translate(-50%, -50%)";
+      el.style.fontFamily = "'Courier New', monospace";
+      el.style.fontWeight = "900"; el.style.fontSize = "28px";
+      el.style.pointerEvents = "none"; el.style.zIndex = "30";
+      el.style.letterSpacing = "0.2em";
+      el.style.whiteSpace = "nowrap";
+      el.style.color = `#${colorHex.toString(16).padStart(6, "0")}`;
+      el.style.textShadow = `2px 2px 0 #000, -1px -1px 0 #fff`;
+      el.style.opacity = "1";
+      floatRef.current.appendChild(el);
+      g.floatTexts.push({ el, life: 1.4, vy: -60, baseTop });
+    }
+
+    // ============================================================
+    // LOOP
+    // ============================================================
+    const loop = () => {
+      if (!gameRef.current) return;
+      const g = gameRef.current;
+      const dt = Math.min(0.05, g.clock.getDelta());
+
+      if (g.paused) {
+        g.renderer.render(g.scene, g.camera);
+        g.raf = requestAnimationFrame(loop);
+        return;
+      }
+
+      if (g.countdown > 0) {
+        const before = Math.ceil(g.countdown / COUNTDOWN_STEP);
+        g.countdown = Math.max(0, g.countdown - dt);
+        const after = Math.ceil(g.countdown / COUNTDOWN_STEP);
+        if (after !== before) {
+          if (after === 0) { sfx.go(); spawnFloatText(g, "GO!", g.active.accentGreen); }
+          else sfx.tick();
+        }
+        pushHud(g);
+        g.renderer.render(g.scene, g.camera);
+        g.raf = requestAnimationFrame(loop);
+        return;
+      }
+
+      const k = g.keys;
+      const timeScale = g.slowmoTimer > 0 ? 0.5 : 1;
+      const gdt = dt * timeScale;
+
+      if (paletteLerp < 1) {
+        paletteLerp = Math.min(1, paletteLerp + dt / 1.5);
+        g.lerpPalette();
+      }
+
+      if (g.invuln > 0) g.invuln = Math.max(0, g.invuln - dt);
+      if (g.biteAnim > 0) g.biteAnim = Math.max(0, g.biteAnim - dt);
+      if (g.lungeAnim > 0) g.lungeAnim = Math.max(0, g.lungeAnim - dt);
+
+      // ========== INPUT ==========
+      const locked = g.lungeAnim > 0;
+      if (!locked) {
+        if ((g.onGround || g.boss) && g.sliding <= 0) {
+          if ((k["ArrowLeft"] || k["a"] || k["A"]) && g.targetLane > 0) {
+            g.targetLane--; k["ArrowLeft"] = false; k["a"] = false; k["A"] = false;
+            spawnDust(g, g.croc.position.x + 0.3, 0.1, 0.4, 4, { spread: 0.8 });
+          } else if ((k["ArrowRight"] || k["d"] || k["D"]) && g.targetLane < 2) {
+            g.targetLane++; k["ArrowRight"] = false; k["d"] = false; k["D"] = false;
+            spawnDust(g, g.croc.position.x - 0.3, 0.1, 0.4, 4, { spread: 0.8 });
+          }
+        }
+        if ((k["ArrowUp"] || k["w"] || k["W"] || k[" "]) && g.jumpsLeft > 0) {
+          g.vy = JUMP_V; g.onGround = false; g.jumpsLeft--;
+          k["ArrowUp"] = false; k["w"] = false; k["W"] = false; k[" "] = false;
+          if (g.jumpsLeft === 1) sfx.doubleJump(); else sfx.jump();
+          spawnDust(g, g.croc.position.x, 0.1, 0.3, 8, { spread: 0.8 });
+        }
+        if ((k["ArrowDown"] || k["s"] || k["S"]) && g.onGround && g.sliding <= 0) {
+          g.sliding = SLIDE_TIME;
+          spawnDust(g, g.croc.position.x, 0.1, 0.5, 10, { spread: 0.6 });
+        }
+      }
+      g.sliding = Math.max(0, g.sliding - gdt);
+
+      // ========== PHYSICS ==========
+      const targetX = LANE_X[g.targetLane];
+
+      if (g.lungeAnim > 0) {
+        const t = 1 - g.lungeAnim / LUNGE_TIME;
+        const lungeAmount = Math.sin(t * Math.PI);
+        g.croc.position.x = g.lungeTargetX * lungeAmount + targetX * (1 - lungeAmount);
+        g.croc.position.z = 5 * lungeAmount;
+        g.spinAnim = Math.sin(t * Math.PI);
+      } else {
+        g.croc.position.x += (targetX - g.croc.position.x) * Math.min(1, LANE_LERP * gdt);
+        g.croc.position.z = 0;
+        g.spinAnim = 0;
+      }
+      g.croc.rotation.y = g.spinAnim * Math.PI;
+
+      const wasOnGround = g.onGround;
+      g.vy -= GRAVITY * gdt;
+      g.y += g.vy * gdt;
+      if (g.y <= 0) {
+        g.y = 0; g.vy = 0; g.onGround = true; g.jumpsLeft = 2;
+        if (!wasOnGround) spawnDust(g, g.croc.position.x, 0.1, 0.3, 15, { spread: 1.2, size: 0.18 });
+      }
+      g.croc.position.y = g.y;
+      const targetSy = g.sliding > 0 ? 0.5 : 1;
+      g.croc.scale.y += (targetSy - g.croc.scale.y) * Math.min(1, 14 * gdt);
+      g.croc.rotation.x += ((g.sliding > 0 ? 0.4 : 0) - g.croc.rotation.x) * Math.min(1, 12 * gdt);
+      const leanX = (targetX - g.croc.position.x) * 0.08;
+      g.croc.rotation.z += (-leanX - g.croc.rotation.z) * Math.min(1, 10 * gdt);
+
+      g.crocShadow.position.x = g.croc.position.x;
+      g.crocShadow.position.z = g.croc.position.z;
+      const shScale = Math.max(0.35, 1 - g.y * 0.22);
+      g.crocShadow.scale.set(shScale, shScale, 1);
+      (g.crocShadow.material as THREE.MeshBasicMaterial).opacity = 0.1 + 0.14 * shScale;
+
+      const snout = g.croc.getObjectByName("snout");
+      const jaw = g.croc.getObjectByName("jaw");
+      if (snout) {
+        const lungeT = g.lungeAnim > 0 ? Math.sin((1 - g.lungeAnim / LUNGE_TIME) * Math.PI) : 0;
+        const biteT = g.biteAnim > 0 ? Math.sin((1 - g.biteAnim / 0.25) * Math.PI) : 0;
+        snout.position.z = -0.85 - lungeT * 1.5 - biteT * 0.3;
+        snout.position.y = 0.95 + lungeT * 0.3;
+      }
+      if (jaw) {
+        const openT = Math.max(
+          g.lungeAnim > 0 ? Math.sin((1 - g.lungeAnim / LUNGE_TIME) * Math.PI) : 0,
+          g.biteAnim > 0 ? Math.sin((1 - g.biteAnim / 0.25) * Math.PI) : 0
+        );
+        jaw.rotation.x = -openT * 0.8;
+      }
+
+      const t = performance.now() * 0.01;
+      const cycle = Math.sin(t * 1.6);
+      const legBL = g.croc.getObjectByName("legBL");
+      const legBR = g.croc.getObjectByName("legBR");
+      if (legBL) legBL.rotation.x = cycle * 0.5;
+      if (legBR) legBR.rotation.x = -cycle * 0.5;
+
+      if (g.onGround && g.sliding <= 0 && g.lungeAnim <= 0) {
+        g.dustTimer -= gdt;
+        if (g.dustTimer <= 0) {
+          g.dustTimer = 0.15;
+          const side = cycle > 0 ? 0.15 : -0.15;
+          spawnDust(g, g.croc.position.x + side, 0.05, 0.5, 2, { spread: 0.3, size: 0.12 });
+        }
+      }
+      if (g.sliding > 0) {
+        g.dustTimer -= gdt;
+        if (g.dustTimer <= 0) {
+          g.dustTimer = 0.05;
+          spawnDust(g, g.croc.position.x + (Math.random() - 0.5) * 0.5, 0.05, 0.8, 2, { spread: 0.4, size: 0.14 });
+        }
+      }
+
+      const rageActive = g.rage > 0;
+      const baseSpeed = Math.min(MAX_SPEED, BASE_SPEED + g.distance * 0.06);
+      g.speed = rageActive ? baseSpeed * 1.6 : baseSpeed;
+      const moveStep = g.speed * gdt;
+      g.distance += moveStep * (rageActive ? 2 : 1);
+
+      if (g.rage > 0) {
+        g.rage = Math.max(0, g.rage - dt);
+        const pct = g.rage / RAGE_DURATION;
+        let newStage = 0;
+        if (pct <= 0.28) newStage = 2;
+        else if (pct <= 0.5) newStage = 1;
+        if (newStage !== g.rageWarnStage) {
+          g.rageWarnStage = newStage;
+          if (newStage === 1) sfx.rageTick(1);
+          if (newStage === 2) sfx.rageTick(2);
+        }
+      } else if (g.rageWarnStage !== 0) {
+        g.rageWarnStage = 0; sfx.rageEnd();
+      }
+
+      if (g.shieldTimer > 0) g.shieldTimer = Math.max(0, g.shieldTimer - dt);
+      if (g.magnetTimer > 0) g.magnetTimer = Math.max(0, g.magnetTimer - dt);
+      if (g.slowmoTimer > 0) g.slowmoTimer = Math.max(0, g.slowmoTimer - dt);
+
+      const milestone = Math.floor(g.distance / 100);
+      if (milestone > g.lastMilestone) {
+        g.lastMilestone = milestone;
+        if (milestone > 0) { sfx.milestone(); spawnFloatText(g, `+${milestone * 100}m`, g.active.accentYellow); }
+      }
+
+      const shouldBeNight = Math.floor(g.distance / NIGHT_EVERY) % 2 === 1;
+      if (shouldBeNight !== g.night) {
+        g.night = shouldBeNight;
+        Object.assign(target, shouldBeNight ? NIGHT : DAY);
+        paletteLerp = 0;
+      }
+
+      // SCROLL
+      g.dashGroups.forEach((grp: THREE.Group) => {
+        grp.children.forEach((d: THREE.Object3D) => {
+          d.position.z += moveStep;
+          if (d.position.z > 5) d.position.z -= 120;
+        });
+      });
+      g.rippleGroups.forEach((grp: THREE.Group) => {
+        grp.children.forEach((line: THREE.Object3D) => {
+          line.position.z += moveStep;
+          if (line.position.z > 5) line.position.z -= 100;
+        });
+      });
+      g.sideProps.forEach((prop: THREE.Group) => {
+        prop.position.z += moveStep;
+        if (prop.position.z > 8) {
+          prop.position.z -= 120;
+          prop.position.x = prop.userData.side * (LANE_W * 2.5 + Math.random() * 4);
+        }
+      });
+      g.cloudGroups.forEach((c: THREE.Group) => {
+        c.position.z += moveStep * 0.15;
+        if (c.position.z > 10) {
+          c.position.z = -70 - Math.random() * 20;
+          c.position.x = (Math.random() - 0.5) * 40;
+        }
+      });
+
+      // BOSS SPAWN
+      if (!g.boss && g.distance >= g.bossSpawnAt) {
+        spawnBoss(g);
+        sfx.bossSpawn();
+        spawnFloatText(g, "MEGA-REX IS CHASING YOU!", g.active.accentRed);
+        g.bossSpawnAt += BOSS_METER;
+      }
+
+      // SPAWNERS
+      const bossNear = !!g.boss;
+      g.spawnTimers.obstacle -= gdt;
+      if (g.spawnTimers.obstacle <= 0 && !bossNear) {
+        const difficulty = Math.min(1, g.distance / 800);
+        const count = Math.random() < 0.35 + difficulty * 0.4 ? 2 : 1;
+        const used = new Set<number>();
+        for (let i = 0; i < count; i++) {
+          let lane = Math.floor(Math.random() * 3);
+          let tries = 0;
+          while (used.has(lane) && tries < 5) { lane = Math.floor(Math.random() * 3); tries++; }
+          used.add(lane);
+          const pool: ObKind[] = ["cactus_small", "cactus_small", "cactus_tall", "rock"];
+          if (difficulty > 0.15) pool.push("ptero_low", "pit");
+          if (difficulty > 0.3) pool.push("ptero_high", "spike");
+          if (difficulty > 0.5) pool.push("pillar");
+          spawnObstacle(g, lane, pool[Math.floor(Math.random() * pool.length)], -VIEW + 5);
+        }
+        g.spawnTimers.obstacle = Math.max(0.7, 1.6 - difficulty * 0.7);
+      }
+      g.spawnTimers.meat -= gdt;
+      if (g.spawnTimers.meat <= 0 && !bossNear) {
+        spawnMeat(g, Math.floor(Math.random() * 3), -VIEW + 5);
+        g.spawnTimers.meat = 7 + Math.random() * 4;
+      }
+      g.spawnTimers.enemy -= gdt;
+      if (g.spawnTimers.enemy <= 0 && !bossNear) {
+        const difficulty = Math.min(1, g.distance / 1200);
+        const roll = Math.random();
+        let kind: EnemyKind = roll < 0.6 ? "raptor" : roll < 0.9 ? "bat" : "snake";
+        if (kind === "snake" && difficulty < 0.4) kind = "raptor";
+        spawnEnemy(g, kind, Math.floor(Math.random() * 3), -VIEW + 5);
+        g.spawnTimers.enemy = 8 + Math.random() * 5;
+      }
+      g.spawnTimers.power -= gdt;
+      if (g.spawnTimers.power <= 0 && !bossNear) {
+        const pool: PowerKind[] = ["shield", "magnet", "slowmo"];
+        spawnPower(g, pool[Math.floor(Math.random() * pool.length)], Math.floor(Math.random() * 3), -VIEW + 5);
+        g.spawnTimers.power = 15 + Math.random() * 8;
+      }
+
+      // OBSTACLES
+      for (let i = g.obstacles.length - 1; i >= 0; i--) {
+        const o = g.obstacles[i];
+        o.z += moveStep;
+        o.group.position.z = o.z;
+        if (o.wingL && o.wingR) {
+          const flap = Math.sin(performance.now() * 0.02) * 0.5;
+          o.wingL.rotation.z = flap; o.wingR.rotation.z = -flap;
+        }
+        if (o.kind === "ptero_low" || o.kind === "ptero_high") {
+          o.group.position.y = Math.sin(performance.now() * 0.005 + i) * 0.15;
+        }
+        if (o.z > 8) { g.scene.remove(o.group); g.obstacles.splice(i, 1); continue; }
+        if (!o.hit && Math.abs(o.z - PLAYER_Z) < 1.1 && o.lane === g.targetLane) {
+          const clears = obstacleCleared(o.kind, g.y, g.sliding);
+          if (!clears) {
+            o.hit = true;
+            if (g.shieldTimer > 0 || rageActive) {
+              spawnParticles(g, LANE_X[o.lane], 1, 0, 12, g.active.accentRed, { speed: 6, life: 0.6 });
+              g.scene.remove(o.group); g.obstacles.splice(i, 1);
+            } else if (crash(g)) {
+              spawnParticles(g, LANE_X[o.lane], 1, 0, 18, g.active.accentRed, { speed: 7, life: 0.7 });
+            }
+          }
+        }
+      }
+
+      // ENEMIES
+      for (let i = g.enemies.length - 1; i >= 0; i--) {
+        const e = g.enemies[i];
+        let ez = moveStep;
+        if (e.kind === "raptor") ez += 12 * gdt;
+        if (e.kind === "snake") ez += 4 * gdt;
+        e.z += ez; e.phase += gdt; e.group.position.z = e.z;
+
+        if (e.laneStrip) {
+          e.laneStrip.position.z = e.z;
+          const mat = e.laneStrip.material as THREE.MeshBasicMaterial;
+          const dist = Math.abs(e.z - PLAYER_Z);
+          const prox = Math.max(0, 1 - dist / 25);
+          mat.opacity = prox * 0.45;
+        }
+
+        if (e.kind === "raptor" && !e.locked) {
+          if (Math.abs(e.z - PLAYER_Z) < 18) {
+            e.targetLane = g.targetLane;
+            e.locked = true;
+            e.laneStrip.position.x = LANE_X[e.targetLane];
+            spawnParticles(g, LANE_X[e.targetLane], 0.1, e.z, 6, 0xff6a2a, { speed: 3, life: 0.4 });
+          }
+        }
+        if (e.kind === "raptor") {
+          e.group.position.x += (LANE_X[e.targetLane] - e.group.position.x) * Math.min(1, 4 * gdt);
+        }
+        if (e.kind === "bat") {
+          e.group.position.y = e.baseY + Math.sin(e.phase * 4) * 0.8;
+          e.group.position.x = LANE_X[e.lane];
+        }
+        if (e.kind === "snake") {
+          e.group.position.y = e.baseY + Math.max(0, Math.sin(e.phase * 3) * 0.4);
+          e.group.position.x = LANE_X[e.lane];
+        }
+
+        if (e.z > 8) {
+          if (e.laneStrip) g.scene.remove(e.laneStrip);
+          if (e.kind === "snake" && !e.dead) spawnMeat(g, e.lane, e.z - 5);
+          g.scene.remove(e.group); g.enemies.splice(i, 1);
+          continue;
+        }
+
+        if (!e.dead && !e.hit && Math.abs(e.z - PLAYER_Z) < 1.2) {
+          const enemyLane = Math.round((e.group.position.x + LANE_W) / LANE_W);
+          if (enemyLane === g.targetLane) {
+            e.hit = true;
+            let canAvoid = false;
+            if (e.kind === "raptor") canAvoid = g.y > 1.4;
+            if (e.kind === "bat") canAvoid = g.sliding > 0 || g.y > 2.4;
+            if (e.kind === "snake") canAvoid = g.y > 2.0;
+            if (!canAvoid) {
+              if (g.shieldTimer > 0 || rageActive) killEnemy(g, e, i);
+              else if (crash(g)) {
+                spawnParticles(g, e.group.position.x, 1, 0, 16, g.active.accentRed, { speed: 7, life: 0.7 });
+                killEnemy(g, e, i);
+              }
+            } else if (e.kind === "raptor" || e.kind === "snake") {
+              killEnemy(g, e, i, true);
+            }
+          }
+        }
+      }
+
+      // MEAT
+      for (let i = g.meats.length - 1; i >= 0; i--) {
+        const m = g.meats[i];
+        m.z += moveStep;
+        m.group.position.z = m.z;
+        m.group.rotation.y += dt * 2;
+        m.group.position.y = 1.2 + Math.sin(performance.now() * 0.005 + i) * 0.15;
+        const ring = m.group.getObjectByName("ring");
+        if (ring) ring.rotation.z += dt * 1.5;
+        if (g.magnetTimer > 0 && m.z > -20) {
+          const dx = g.croc.position.x - m.group.position.x;
+          const dz = PLAYER_Z - m.z;
+          m.group.position.x += dx * 3 * dt;
+          m.z += dz * 2.5 * dt;
+        }
+        if (m.z > 8) { g.scene.remove(m.group); g.meats.splice(i, 1); continue; }
+        const laneProx = Math.abs(m.group.position.x - g.croc.position.x) < 1.6;
+        if (!m.taken && Math.abs(m.z - PLAYER_Z) < 1.5 && (m.lane === g.targetLane || laneProx)) {
+          m.taken = true;
+          g.rage = RAGE_DURATION;
+          g.rageWarnStage = 0;
+          g.scene.remove(m.group); g.meats.splice(i, 1);
+          sfx.rage();
+          spawnParticles(g, LANE_X[m.lane], 1.2, 0, 20, g.active.accentRed, { speed: 6, life: 0.7 });
+          spawnFloatText(g, "RAGE!", g.active.accentRed);
+        }
+      }
+
+      // POWERS
+      for (let i = g.powers.length - 1; i >= 0; i--) {
+        const pu = g.powers[i];
+        pu.z += moveStep;
+        pu.group.position.z = pu.z;
+        pu.group.rotation.y += dt * 3;
+        pu.group.position.y = 1.3 + Math.sin(performance.now() * 0.006 + i) * 0.2;
+        const ring = pu.group.getObjectByName("ring");
+        if (ring) ring.rotation.z += dt * 2;
+        if (pu.z > 8) { g.scene.remove(pu.group); g.powers.splice(i, 1); continue; }
+        if (!pu.taken && Math.abs(pu.z - PLAYER_Z) < 1.5 && pu.lane === g.targetLane) {
+          pu.taken = true;
+          g.scene.remove(pu.group); g.powers.splice(i, 1);
+          if (pu.kind === "shield") { g.shieldTimer = 3; sfx.shield(); spawnFloatText(g, "SHIELD!", g.active.accentBlue); }
+          if (pu.kind === "magnet") { g.magnetTimer = 5; sfx.magnet(); spawnFloatText(g, "MAGNET!", g.active.accentRed); }
+          if (pu.kind === "slowmo") { g.slowmoTimer = 3; sfx.slowmo(); spawnFloatText(g, "SLOW-MO!", g.active.accentYellow); }
+          spawnParticles(g, LANE_X[pu.lane], 1.3, 0, 16, g.active.accentBlue, { speed: 5, life: 0.6 });
+        }
+      }
+
+      // BOSS
+      if (g.boss) updateBoss(g, gdt);
+
+      // THROW WARNINGS
+      updateThrowWarnings(g, gdt);
+
+      // ROCKS
+      updateTreasures(g, gdt);
+
+      // PARTICLES
+      for (let i = g.particles.length - 1; i >= 0; i--) {
+        const p = g.particles[i];
+        p.vy -= (p.gravity ?? 12) * gdt;
+        p.mesh.position.x += p.vx * gdt;
+        p.mesh.position.y += p.vy * gdt;
+        p.mesh.position.z += p.vz * gdt;
+        p.mesh.rotation.x += p.spin * gdt;
+        p.mesh.rotation.y += p.spin * gdt;
+        p.life -= gdt;
+        const s = Math.max(0.01, p.life / p.maxLife);
+        p.mesh.scale.setScalar(s);
+        if (p.isDust) {
+          const mat = p.mesh.material as THREE.MeshBasicMaterial;
+          mat.opacity = Math.max(0, p.life / p.maxLife) * 0.85;
+        }
+        if (p.life <= 0) { g.scene.remove(p.mesh); g.particles.splice(i, 1); }
+      }
+
+      // RAGE RINGS
+      const rr = g.rageRing as THREE.Mesh;
+      if (rr) {
+        const rm = rr.material as THREE.MeshBasicMaterial;
+        rm.color.setHex(g.rageWarnStage === 2 ? 0xff2a3a : g.rageWarnStage === 1 ? 0xffc107 : 0xff2a3a);
+        rm.opacity += ((g.rage > 0 ? 0.9 : 0) - rm.opacity) * Math.min(1, 8 * dt);
+        rr.scale.setScalar(1 + Math.sin(performance.now() * 0.02) * 0.3);
+      }
+      const rtr = g.rageTimerRing as THREE.Mesh;
+      if (rtr) {
+        const rm = rtr.material as THREE.MeshBasicMaterial;
+        if (g.rage > 0) {
+          const pct = g.rage / RAGE_DURATION;
+          rm.opacity = 0.9;
+          rm.color.setHex(pct < 0.28 ? 0xff2a3a : pct < 0.5 ? 0xffc107 : 0xffeb3b);
+          rtr.scale.setScalar(1 + (1 - pct) * 0.3);
+        } else {
+          rm.opacity += (0 - rm.opacity) * Math.min(1, 10 * dt);
+        }
+      }
+      const sb = g.shieldBubble as THREE.Mesh;
+      if (sb) {
+        const sm = sb.material as THREE.MeshBasicMaterial;
+        sm.opacity += ((g.shieldTimer > 0 ? 0.6 : 0) - sm.opacity) * Math.min(1, 10 * dt);
+        sb.scale.setScalar(1 + Math.sin(performance.now() * 0.03) * 0.05);
+      }
+
+      g.croc.visible = g.invuln <= 0 || Math.floor(g.invuln * 14) % 2 === 0;
+
+      // FLOAT TEXTS
+      for (let i = g.floatTexts.length - 1; i >= 0; i--) {
+        const ft = g.floatTexts[i];
+        ft.life -= dt;
+        ft.el.style.top = `${ft.baseTop + (1.4 - ft.life) * ft.vy / 30}%`;
+        ft.el.style.opacity = String(Math.max(0, ft.life / 1.4));
+        if (ft.life <= 0) { ft.el.remove(); g.floatTexts.splice(i, 1); }
+      }
+
+      // ============================================================
+      // CAMERA — back-right chase POV lerp
+      // ============================================================
+      camBossTarget = g.boss ? 1 : 0;
+      // Slower lerp so the transition feels cinematic
+      const camLerpRate = camBossTarget > camBossMix ? 1.5 : 2.5;
+      camBossMix += (camBossTarget - camBossMix) * Math.min(1, camLerpRate * dt);
+      if (Math.abs(camBossMix - camBossTarget) < 0.005) camBossMix = camBossTarget;
+
+      // Blend between normal and boss camera pose
+      // Pick the boss pose for the current fight phase and ease toward it
+      const bs = g.boss ? g.boss.state : "";
+      const poseKey = g.lungeAnim > 0 || bs === "staggered" || bs === "snapStrike" ? "bite"
+        : bs === "dying" ? "dying"
+        : bs === "windup" || bs === "throwing" || bs === "snapWarn" ? "warn"
+        : "chase";
+      const tp = CAM_POSES[poseKey];
+      const pk = Math.min(1, 2.5 * dt);
+      (Object.keys(tp) as (keyof typeof tp)[]).forEach((key) => { bossPose[key] += (tp[key] - bossPose[key]) * pk; });
+
+      const camX = CAM_NORMAL.x + (bossPose.x - CAM_NORMAL.x) * camBossMix;
+      const camY = CAM_NORMAL.y + (bossPose.y - CAM_NORMAL.y) * camBossMix;
+      const camZ = CAM_NORMAL.z + (bossPose.z - CAM_NORMAL.z) * camBossMix;
+      const lookX = CAM_NORMAL.lookX + (bossPose.lookX - CAM_NORMAL.lookX) * camBossMix;
+      const lookY = CAM_NORMAL.lookY + (bossPose.lookY - CAM_NORMAL.lookY) * camBossMix;
+      const lookZ = CAM_NORMAL.lookZ + (bossPose.lookZ - CAM_NORMAL.lookZ) * camBossMix;
+      const fov = CAM_NORMAL.fov + (bossPose.fov - CAM_NORMAL.fov) * camBossMix;
+
+      g.camera.position.x += (camX + g.croc.position.x * 0.35 * (1 - camBossMix * 0.7) - g.camera.position.x) * Math.min(1, 4 * dt);
+      if (g.shake > 0) {
+        g.camera.position.x += (Math.random() - 0.5) * g.shake;
+        g.camera.position.y = camY + (Math.random() - 0.5) * g.shake;
+        g.shake *= 0.85;
+      } else {
+        g.camera.position.y += (camY - g.camera.position.y) * Math.min(1, 6 * dt);
+      }
+      g.camera.position.z += (camZ - g.camera.position.z) * Math.min(1, 4 * dt);
+
+      // FOV lerp
+      if (Math.abs(g.camera.fov - fov) > 0.1) {
+        g.camera.fov += (fov - g.camera.fov) * Math.min(1, 3 * dt);
+        g.camera.updateProjectionMatrix();
+      }
+
+      g.camera.lookAt(lookX + g.croc.position.x * 0.3, lookY + g.y * 0.4, lookZ);
+      g.hitFlash = Math.max(0, g.hitFlash - dt);
+      if (flashRef.current) flashRef.current.style.opacity = String(Math.min(1, g.hitFlash / 0.35) * 0.7);
+
+      pushHud(g);
+
+      g.renderer.render(g.scene, g.camera);
+      if (g.running) g.raf = requestAnimationFrame(loop);
+    };
+
+    // ============================================================
+    // HELPERS
+    // ============================================================
+    function pushHud(g: any) {
+      const now = performance.now();
+      if (now - g._lastHud < 80) return;
+      g._lastHud = now;
+      const danger = [false, false, false];
+      g.warnings.forEach((w: ThrowWarning) => { if (w.started) danger[w.lane] = true; });
+      g.treasures.forEach((c: Treasure) => {
+        if (!c.landed) danger[c.lane] = true;
+      });
+      if (g.boss && g.boss.snapZone) danger[g.boss.snapLane] = true;
+      const bossProgress = g.boss
+        ? 1
+        : Math.min(1, (g.distance % BOSS_METER) / BOSS_METER);
+      setHud((h) => ({
+        ...h,
+        score: Math.floor(g.distance),
+        lives: g.lives,
+        night: g.night,
+        rage: g.rage,
+        shield: g.shieldTimer,
+        magnet: g.magnetTimer,
+        slowmo: g.slowmoTimer,
+        bossActive: !!g.boss,
+        bossHp: g.boss ? g.boss.hp : 0,
+        bossMaxHp: g.boss ? g.boss.maxHp : 2,
+        bossRound: g.boss ? g.boss.round : 0,
+        bossState: g.boss ? g.boss.state : "",
+        bossTime: g.boss ? Math.max(0, BOSS_FIGHT_TIME - g.boss.fightT) : 0,
+        milestoneProgress: (g.distance % 100) / 100,
+        bossProgress,
+        invuln: g.invuln,
+        dangerLanes: danger,
+        lane: g.targetLane,
+        countdown: Math.ceil(g.countdown / COUNTDOWN_STEP),
+        bossesDefeated: g.bossesDefeated,
+        biteAnimating: g.lungeAnim > 0,
+      }));
+    }
+
+    function crash(g: any): boolean {
+      if (g.invuln > 0 || g.lives <= 0) return false;
+      g.lives--;
+      g.shake = 0.6;
+      g.hitFlash = 0.35;
+      g.speed = Math.max(BASE_SPEED, g.speed - 6);
+      sfx.hit();
+      spawnFloatText(g, "-1 ♥", 0xd63c1c);
+      if (g.lives <= 0) {
+        g.invuln = 0;
+        g.running = false;
+        sfx.death();
+        pushScore(Math.floor(g.distance));
+        setTimeout(() => { deadAtRef.current = performance.now(); setPhase("dead"); }, 800);
+      } else {
+        g.invuln = INVULN_TIME;
+      }
+      return true;
+    }
+
+    function obstacleCleared(kind: ObKind, y: number, sliding: number): boolean {
+      switch (kind) {
+        case "cactus_small": case "rock": return y > 1.2;
+        case "cactus_tall": return y > 1.8;
+        case "spike": return y > 2.4;
+        case "pillar": return false;
+        case "pit": return y > 0.6;
+        case "ptero_low": return y > 2.0;
+        case "ptero_high": return sliding > 0 || y > 2.4;
+      }
+    }
+
+    function killEnemy(g: any, e: Enemy, i: number, dropMeat = true) {
+      e.dead = true;
+      spawnParticles(g, e.group.position.x, 1, 0, 14, g.active.accentPurple, { speed: 6, life: 0.7 });
+      if (e.laneStrip) g.scene.remove(e.laneStrip);
+      if (dropMeat && (e.kind === "raptor" || e.kind === "snake")) spawnMeat(g, e.lane, e.z - 2);
+      g.scene.remove(e.group); g.enemies.splice(i, 1);
+    }
+
+    // ============================================================
+    // AUTO-BITE
+    // ============================================================
+    function triggerAutoBite(g: any) {
+      const b = g.boss as Boss;
+      if (!b || b.state === "dead") return;
+      b.biting = true;
+      g.lungeAnim = LUNGE_TIME;
+      g.lungeTargetX = b.group.position.x;
+      sfx.lunge();
+      sfx.spin();
+      spawnFloatText(g, "TURN & BITE!", g.active.accentGreen);
+      setTimeout(() => {
+        if (!gameRef.current) return;
+        const g2 = gameRef.current;
+        if (!g2.boss) return;
+        g2.boss.biting = false;
+        g2.biteAnim = 0.25;
+        sfx.biteSnap();
+        g2.shake = 1.0;
+        const b2 = g2.boss as Boss;
+        b2.hp--;
+        spawnParticles(g2, b2.group.position.x, 3, b2.group.position.z, 30, 0xff2a3a, { speed: 9, life: 0.8 });
+        spawnParticles(g2, b2.group.position.x, 3, b2.group.position.z, 20, 0xffc107, { speed: 7, life: 0.7 });
+        spawnFloatText(g2, "CHOMP!", g2.active.accentRed);
+        if (b2.hp <= 0) killBoss(g2);
+        else {
+          b2.state = "idle";
+          b2.stateTimer = 1.3;
+        }
+      }, LUNGE_TIME * 500);
+    }
+
+    // ============================================================
+    // BOSS — chases from behind
+    // ============================================================
+    function spawnBoss(g: any) {
+      const hp = Math.min(BOSS_MAX_HP, 2 + g.bossesDefeated);
+      const group = new THREE.Group();
+      group.position.set(0, 0, BOSS_Z);
+
+      const skinMat = new THREE.MeshBasicMaterial({ color: 0x4a3a20 });
+      const skinDarkMat = new THREE.MeshBasicMaterial({ color: 0x2a1a08 });
+      const plateMat = new THREE.MeshBasicMaterial({ color: 0x6a4a28 });
+      const teethMat = new THREE.MeshBasicMaterial({ color: 0xf0f0f0 });
+      const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff2a3a });
+      const pupilMat = new THREE.MeshBasicMaterial({ color: 0x2a0000 });
+      const hornMat = new THREE.MeshBasicMaterial({ color: 0x1a0a02 });
+
+      const bodyGroup = new THREE.Group();
+      bodyGroup.position.y = 0;
+      group.add(bodyGroup);
+
+      const torsoCore = new THREE.Mesh(new THREE.BoxGeometry(5, 5, 6), skinMat);
+      torsoCore.position.y = 3.5; bodyGroup.add(torsoCore);
+      for (let i = 0; i < 4; i++) {
+        const plate = new THREE.Mesh(new THREE.BoxGeometry(5.3, 0.4, 6.2), plateMat);
+        plate.position.y = 1.9 + i * 1.1;
+        bodyGroup.add(plate);
+      }
+      // dorsal ridge — the main thing you see from the back-right camera
+      for (let i = 0; i < 6; i++) {
+        const spike = new THREE.Mesh(new THREE.ConeGeometry(0.6 - i * 0.05, 1.7 - i * 0.12, 4), hornMat);
+        spike.position.set(0, 6.5, -2 + i * 1.0);
+        bodyGroup.add(spike);
+      }
+      for (let i = 0; i < 3; i++) {
+        const glow = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), eyeMat);
+        glow.position.set(0, 5.9 - i * 0.05, -1.2 + i * 1.6);
+        bodyGroup.add(glow);
+      }
+      // left arm for a symmetric silhouette
+      const armL = new THREE.Mesh(new THREE.BoxGeometry(0.9, 2.6, 0.9), skinDarkMat);
+      armL.position.set(-3, 3, -0.5);
+      bodyGroup.add(armL);
+
+      const headGroup = new THREE.Group();
+      headGroup.position.set(0, 7.5, -2);
+      bodyGroup.add(headGroup);
+
+      const cranium = new THREE.Mesh(new THREE.BoxGeometry(4, 3.6, 3.6), skinMat);
+      headGroup.add(cranium);
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.6, 0.8), skinDarkMat);
+      brow.position.set(0, 1.3, -1.8);
+      headGroup.add(brow);
+      const upperJaw = new THREE.Mesh(new THREE.BoxGeometry(3, 1.2, 2.6), skinMat);
+      upperJaw.position.set(0, -0.4, -2.2);
+      headGroup.add(upperJaw);
+
+      const snoutGroup = new THREE.Group();
+      snoutGroup.position.set(0, -0.9, -3.4);
+      headGroup.add(snoutGroup);
+      const lowerJaw = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.8, 2.4), skinDarkMat);
+      lowerJaw.position.set(0, -0.4, -0.2);
+      snoutGroup.add(lowerJaw);
+
+      for (let i = 0; i < 7; i++) {
+        const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.55, 0.28), teethMat);
+        tooth.position.set(-1.2 + i * 0.4, -0.15, -0.9);
+        snoutGroup.add(tooth);
+      }
+      const fangL = new THREE.Mesh(new THREE.ConeGeometry(0.25, 0.9, 4), teethMat);
+      fangL.position.set(-1.35, -0.35, -1.05); fangL.rotation.z = Math.PI;
+      snoutGroup.add(fangL);
+      const fangR = new THREE.Mesh(new THREE.ConeGeometry(0.25, 0.9, 4), teethMat);
+      fangR.position.set(1.35, -0.35, -1.05); fangR.rotation.z = Math.PI;
+      snoutGroup.add(fangR);
+
+      const eyeL = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.3), eyeMat);
+      eyeL.position.set(-1.1, 0.3, -1.85); headGroup.add(eyeL);
+      const pupilL = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.55, 0.1), pupilMat);
+      pupilL.position.set(-1.1, 0.3, -2.05); headGroup.add(pupilL);
+      const eyeR = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.3), eyeMat);
+      eyeR.position.set(1.1, 0.3, -1.85); headGroup.add(eyeR);
+      const pupilR = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.55, 0.1), pupilMat);
+      pupilR.position.set(1.1, 0.3, -2.05); headGroup.add(pupilR);
+
+      const horn1 = new THREE.Mesh(new THREE.ConeGeometry(0.5, 2.2, 5), hornMat);
+      horn1.position.set(-1.2, 2.6, -0.2); horn1.rotation.z = 0.3;
+      headGroup.add(horn1);
+      const horn2 = new THREE.Mesh(new THREE.ConeGeometry(0.5, 2.2, 5), hornMat);
+      horn2.position.set(1.2, 2.6, -0.2); horn2.rotation.z = -0.3;
+      headGroup.add(horn2);
+
+      const tailRoot = new THREE.Group();
+      tailRoot.position.set(0, 3, 3);
+      bodyGroup.add(tailRoot);
+      let lastSeg: THREE.Group = tailRoot;
+      for (let i = 0; i < 4; i++) {
+        const seg = new THREE.Group();
+        const size = 1.4 - i * 0.2;
+        const segMesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, 1.6), skinMat);
+        segMesh.position.set(0, 0, 1.2);
+        seg.add(segMesh);
+        const tailSpike = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.8, 4), hornMat);
+        tailSpike.position.set(0, size / 2 + 0.3, 1.2);
+        seg.add(tailSpike);
+        seg.position.set(0, -i * 0.25, 1.6);
+        lastSeg.add(seg);
+        lastSeg = seg;
+      }
+
+      let legL: THREE.Group | undefined;
+      let legR: THREE.Group | undefined;
+      for (let side = -1; side <= 1; side += 2) {
+        const legRoot = new THREE.Group();
+        legRoot.position.set(side * 1.6, 3.0, 1);
+        bodyGroup.add(legRoot);
+        if (side < 0) legL = legRoot; else legR = legRoot;
+        const thigh = new THREE.Mesh(new THREE.BoxGeometry(1.3, 2.2, 1.3), skinMat);
+        thigh.position.y = -1;
+        legRoot.add(thigh);
+        const shin = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.6, 0.9), skinDarkMat);
+        shin.position.set(0, -2.5, -0.15);
+        legRoot.add(shin);
+        for (let c = 0; c < 3; c++) {
+          const claw = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.5, 4), hornMat);
+          claw.position.set(-0.3 + c * 0.3, -3.4, -0.5);
+          claw.rotation.x = -Math.PI / 2;
+          legRoot.add(claw);
+        }
+      }
+
+      const throwArm = new THREE.Group();
+      throwArm.position.set(3, 4.5, 0);
+      bodyGroup.add(throwArm);
+      const upperArm = new THREE.Mesh(new THREE.BoxGeometry(1, 2.5, 1), skinMat);
+      upperArm.position.y = -1;
+      throwArm.add(upperArm);
+      const foreArm = new THREE.Mesh(new THREE.BoxGeometry(0.8, 2, 0.8), skinDarkMat);
+      foreArm.position.y = -3;
+      throwArm.add(foreArm);
+      for (let c = 0; c < 3; c++) {
+        const claw = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.6, 4), hornMat);
+        claw.position.set(-0.25 + c * 0.25, -4.2, 0);
+        throwArm.add(claw);
+      }
+
+      const bossShadow = new THREE.Mesh(
+        new THREE.CircleGeometry(3.5, 24),
+        new THREE.MeshBasicMaterial({
+          color: 0x000000, transparent: true, opacity: 0.35, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        })
+      );
+      bossShadow.rotation.x = -Math.PI / 2;
+      bossShadow.position.set(0, 0.02, 0);
+      group.add(bossShadow);
+
+      const lungeRing = new THREE.Mesh(
+        new THREE.RingGeometry(1.5, 2.2, 32),
+        new THREE.MeshBasicMaterial({ color: 0xffc107, transparent: true, opacity: 0, side: THREE.DoubleSide })
+      );
+      lungeRing.rotation.x = -Math.PI / 2;
+      lungeRing.position.set(0, 0, -3);
+      snoutGroup.add(lungeRing);
+
+      g.scene.add(group);
+      g.boss = {
+        group, head: headGroup, snout: snoutGroup, tail: tailRoot, throwArm, lungeRing,
+        hp, maxHp: hp,
+        state: "idle", stateTimer: 2.0, round: 0, maxRound: hp,
+        staggerTimer: 0, dyingTimer: 0,
+        chaseZ: BOSS_CHASE_Z,
+        legL, legR, biting: false, fightT: 0,
+        snapsLeft: 0, snapLane: 1, snapTotal: 1, snapResolved: false,
+      };
+    }
+
+    function updateBoss(g: any, gdt: number) {
+      const b = g.boss as Boss;
+      if (!b) return;
+
+      // Fight clock: boss retreats when time runs out, so the fight can never be endless
+      if (b.state !== "dying") b.fightT += gdt;
+      if (b.fightT >= BOSS_FIGHT_TIME && b.state !== "dying" && b.state !== "staggered" && b.state !== "snapStrike" && !b.biting) {
+        retreatBoss(g);
+        return;
+      }
+
+      // Run cycle
+      if (b.legL && b.legR) {
+        const stride = Math.sin(performance.now() * 0.009);
+        b.legL.rotation.x = stride * 0.6;
+        b.legR.rotation.x = -stride * 0.6;
+      }
+
+      // Chase lope — gets closer over time
+      b.chaseZ = Math.max(11, b.chaseZ - 0.35 * gdt);
+      b.group.position.z = b.chaseZ;
+      if (b.state !== "snapWarn" && b.state !== "snapStrike") {
+        b.group.position.x += (0 - b.group.position.x) * Math.min(1, 3 * gdt);
+      }
+      b.group.position.y = Math.abs(Math.sin(performance.now() * 0.003)) * 0.5;
+
+      if (b.tail) b.tail.rotation.y = Math.sin(performance.now() * 0.004) * 0.15;
+
+      if (b.throwArm) {
+        const targetRot = b.state === "windup" ? -1.2 : b.state === "throwing" ? -0.3 : 0.2;
+        b.throwArm.rotation.x += (targetRot - b.throwArm.rotation.x) * Math.min(1, 6 * gdt);
+      }
+
+      b.stateTimer -= gdt;
+
+      const lrMat = b.lungeRing.material as THREE.MeshBasicMaterial;
+      if (b.state === "staggered") {
+        b.staggerTimer = Math.max(0, b.staggerTimer - gdt);
+        const pulse = 0.6 + 0.4 * Math.sin(performance.now() * 0.01);
+        lrMat.opacity = pulse;
+        b.lungeRing.scale.setScalar(1 + Math.sin(performance.now() * 0.015) * 0.3);
+      } else {
+        lrMat.opacity += (0 - lrMat.opacity) * Math.min(1, 8 * gdt);
+      }
+
+      switch (b.state) {
+        case "idle": {
+          b.head.rotation.x = Math.sin(performance.now() * 0.003) * 0.05;
+          if (b.stateTimer <= 0) {
+            b.state = "windup";
+            b.round++;
+            const cascadeLen = planThrowWave(g, b.round);
+            // new move: telegraphed lunge-bite after the rocks (always from round 2, always for later bosses)
+            b.snapsLeft = (b.round >= 2 || g.bossesDefeated >= 1 || Math.random() < 0.4) ? 1 + (g.bossesDefeated >= 2 ? 1 : 0) : 0;
+            b.stateTimer = cascadeLen + 0.3;
+            sfx.bossRoar();
+            spawnFloatText(g, "⚠ ROCKS INCOMING!", g.active.gold);
+          }
+          break;
+        }
+        case "windup": {
+          b.head.rotation.x = -0.35 + Math.sin(performance.now() * 0.02) * 0.1;
+          if (b.stateTimer <= 0) {
+            const remaining = Math.max(
+              g.warnings.reduce((m: number, w: ThrowWarning) =>
+                Math.max(m, w.started ? w.timer : w.startDelay + w.total), 0),
+              g.treasures.reduce((m: number, c: Treasure) =>
+                Math.max(m, c.landed ? 0.3 : c.duration - c.t * c.duration), 0),
+            );
+            b.state = "throwing";
+            b.stateTimer = remaining + 0.4;
+          }
+          break;
+        }
+        case "throwing": {
+          b.head.rotation.x = 0.1;
+          if (b.stateTimer <= 0) {
+            const pendingWarnings = g.warnings.length > 0;
+            const rocksInAir = g.treasures.some((c: Treasure) => !c.landed);
+            const forced = b.stateTimer < -2.5; // watchdog: never wait forever
+            if ((!pendingWarnings && !rocksInAir && g.treasures.length === 0) || forced) {
+              if (forced) {
+                g.warnings.forEach((w: ThrowWarning) => g.scene.remove(w.group)); g.warnings = [];
+                g.treasures.forEach((c: Treasure) => g.scene.remove(c.group)); g.treasures = [];
+              }
+              if (b.snapsLeft > 0) { b.snapsLeft--; startSnap(g, b); break; }
+              b.state = "staggered";
+              b.staggerTimer = 1.8;
+              b.head.rotation.x = 0.5;
+              sfx.bossStagger();
+              spawnFloatText(g, "STAGGER!", g.active.gold);
+              triggerAutoBite(g);
+            }
+          }
+          break;
+        }
+        case "snapWarn": {
+          const left = Math.max(0, b.stateTimer);
+          const prog = 1 - left / b.snapTotal;
+          const lockT = b.snapTotal * 0.6; // zone aims at you for the first 40%, then LOCKS so you can dodge
+          if (left > lockT) b.snapLane = g.targetLane;
+          const lx = LANE_X[b.snapLane];
+          b.group.position.x += (lx * 0.6 - b.group.position.x) * Math.min(1, 4 * gdt);
+          b.head.rotation.x = -0.5 + Math.sin(performance.now() * 0.03) * 0.08;
+          if (b.snapZone) {
+            const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.001 * (10 + prog * 25));
+            const zm = b.snapZone.material as THREE.MeshBasicMaterial;
+            zm.opacity = 0.3 + pulse * 0.3 + prog * 0.2;
+            zm.color.setHex(left <= lockT ? (pulse > 0.5 ? 0xffffff : 0xff2a3a) : (pulse > 0.5 ? 0xff5a3a : 0xd63c1c));
+            b.snapZone.position.x = lx;
+          }
+          if (b.stateTimer <= 0) {
+            b.state = "snapStrike";
+            b.stateTimer = 0.6;
+            b.snapResolved = false;
+            sfx.lunge();
+          }
+          break;
+        }
+        case "snapStrike": {
+          const el = 0.6 - b.stateTimer;
+          const lx = LANE_X[b.snapLane];
+          const out = el < 0.22 ? el / 0.22 : Math.max(0, 1 - (el - 0.22) / 0.38);
+          b.group.position.x += (lx - b.group.position.x) * Math.min(1, 14 * gdt);
+          b.group.position.z = b.chaseZ + (6.5 - b.chaseZ) * out;
+          b.head.rotation.x = 0.35 * out;
+          if (!b.snapResolved && el >= 0.24) {
+            b.snapResolved = true;
+            sfx.biteSnap();
+            g.shake = Math.max(g.shake, 0.8);
+            if (g.targetLane === b.snapLane && g.y < 1.5) {
+              if (g.shieldTimer > 0 || g.rage > 0) {
+                spawnParticles(g, lx, 1, 0, 15, g.active.accentBlue, { speed: 6, life: 0.6 });
+              } else if (crash(g)) {
+                spawnParticles(g, lx, 1, 0, 22, 0xd63c1c, { speed: 8, life: 0.8 });
+              }
+            } else {
+              spawnFloatText(g, "DODGED!", g.active.accentYellow);
+            }
+          }
+          if (b.stateTimer <= 0) {
+            clearSnapZone(g, b);
+            b.group.position.z = b.chaseZ;
+            if (b.snapsLeft > 0) { b.snapsLeft--; startSnap(g, b); }
+            else enterStagger(g, b);
+          }
+          break;
+        }
+        case "staggered": {
+          b.head.rotation.x = 0.5;
+          // watchdog: if the bite never resolved, resume the fight
+          if (!b.biting && b.staggerTimer <= 0) { b.state = "idle"; b.stateTimer = 1.2; }
+          break;
+        }
+        case "dying": {
+          b.dyingTimer -= gdt;
+          b.group.rotation.z = Math.sin(performance.now() * 0.05) * 0.15;
+          b.group.position.y -= gdt * 1.5;
+          if (Math.random() < 0.7) {
+            spawnParticles(g, b.group.position.x + (Math.random() - 0.5) * 8, b.group.position.y + 4 + Math.random() * 5, b.group.position.z + (Math.random() - 0.5) * 6, 3, 0xff6a2a, { speed: 6, life: 0.8 });
+          }
+          if (b.dyingTimer <= 0) {
+            finishBossDefeat(g);
+          }
+          break;
+        }
+        case "dead":
+          break;
+      }
+    }
+
+    function planThrowWave(g: any, round: number): number {
+      const b = g.boss as Boss;
+      const ratio = round / b.maxRound;
+      let count = 1;
+      if (ratio > 0.7) count = 3;
+      else if (ratio > 0.34) count = 2;
+      if (g.bossesDefeated >= 1) count = Math.min(3, count + 1);
+
+      const lanes: number[] = [];
+      if (Math.random() < 0.7) lanes.push(g.targetLane);
+      let lastLane = lanes[0] ?? -1;
+      while (lanes.length < count) {
+        const candidates: number[] = [];
+        for (let l = 0; l < 3; l++) if (l !== lastLane) candidates.push(l);
+        const pick = candidates[Math.floor(Math.random() * candidates.length)];
+        lanes.push(pick);
+        lastLane = pick;
+      }
+      const unique = new Set(lanes);
+      if (unique.size >= 3) {
+        const dropIdx = Math.floor(Math.random() * lanes.length);
+        lanes.splice(dropIdx, 1);
+        const used = new Set(lanes);
+        for (let l = 0; l < 3 && lanes.length < count; l++) if (!used.has(l)) { lanes.push(l); used.add(l); }
+      }
+
+      const warnT = Math.max(0.9, THROW_WARN_TIME - 0.12 * g.bossesDefeated);
+      lanes.forEach((lane, i) => {
+        createThrowWarning(g, lane, warnT, i === 0, i * THROW_STAGGER);
+      });
+
+      return warnT + (lanes.length - 1) * THROW_STAGGER;
+    }
+
+    function createThrowWarning(
+      g: any,
+      lane: number,
+      total: number,
+      audible: boolean,
+      startDelay: number = 0,
+    ) {
+      const x = LANE_X[lane];
+      const W = 2.6, D = 3.2;
+      const group = new THREE.Group();
+      group.position.set(x, 0, THROW_LANE_Z);
+
+      const flat = (geo: THREE.BufferGeometry, color: number, opacity: number, y: number) => {
+        const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+          color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+        }));
+        m.rotation.x = -Math.PI / 2;
+        m.position.y = y;
+        m.renderOrder = 5;
+        return m;
+      };
+
+      const base = flat(new THREE.PlaneGeometry(W, D), 0xd63c1c, 0.25, 0.04);
+      const fill = flat(new THREE.PlaneGeometry(W, D), 0xffc107, 0.5, 0.05);
+      fill.scale.set(0.001, 0.001, 1);
+      group.add(base, fill);
+
+      const frame: THREE.Mesh[] = [];
+      const th = 0.16;
+      const edge = (w: number, d: number, px: number, pz: number) => {
+        const m = flat(new THREE.PlaneGeometry(w, d), 0xffc107, 0.95, 0.06);
+        m.position.x = px; m.position.z = pz;
+        group.add(m); frame.push(m);
+      };
+      edge(W, th, 0, -D / 2); edge(W, th, 0, D / 2); edge(th, D, -W / 2, 0); edge(th, D, W / 2, 0);
+
+      const icon = new THREE.Group();
+      icon.position.set(0, 0.07, -D / 2 + 0.95);
+      const rockGeo = new THREE.RingGeometry(0.4, 0.7, 3);
+      const rockIcon = flat(rockGeo, 0x8b5a2b, 1, 0);
+      const rockInner = flat(new THREE.RingGeometry(0.2, 0.4, 3), 0xb8860b, 1, 0.001);
+      icon.add(rockIcon, rockInner);
+      group.add(icon);
+
+      group.visible = startDelay <= 0;
+
+      g.scene.add(group);
+      g.warnings.push({
+        group, base, fill, frame, icon,
+        lane, x, z: THROW_LANE_Z,
+        timer: total, total, tick: -1, audible,
+        startDelay, started: startDelay <= 0,
+      } as ThrowWarning);
+    }
+
+    function updateThrowWarnings(g: any, gdt: number) {
+      for (let i = g.warnings.length - 1; i >= 0; i--) {
+        const w = g.warnings[i] as ThrowWarning;
+
+        if (!w.started) {
+          w.startDelay -= gdt;
+          if (w.startDelay <= 0) {
+            w.started = true;
+            w.group.visible = true;
+            if (w.audible) sfx.warn(0);
+          }
+          continue;
+        }
+
+        w.timer -= gdt;
+        const p = Math.min(1, Math.max(0, 1 - w.timer / w.total));
+        const now = performance.now() * 0.001;
+        const imminent = w.timer < 0.35;
+        const pulse = 0.5 + 0.5 * Math.sin(now * (8 + p * 22));
+
+        (w.base.material as THREE.MeshBasicMaterial).opacity = 0.18 + pulse * 0.2 + p * 0.15;
+
+        const fm = w.fill.material as THREE.MeshBasicMaterial;
+        const fs = Math.max(0.001, p);
+        w.fill.scale.set(fs, fs, 1);
+        fm.opacity = 0.35 + p * 0.45;
+        fm.color.setHex(imminent ? 0xfff2b0 : 0xffc107);
+
+        w.frame.forEach((f) => {
+          const m = f.material as THREE.MeshBasicMaterial;
+          m.color.setHex(imminent ? (pulse > 0.5 ? 0xffffff : 0xd63c1c) : (pulse > 0.5 ? 0xffc107 : 0xd63c1c));
+        });
+        w.icon.scale.setScalar(1 + pulse * 0.15);
+
+        if (w.audible) {
+          const idx = Math.ceil(w.timer / 0.375);
+          if (idx !== w.tick) {
+            w.tick = idx;
+            if (w.timer > 0) sfx.warn(p);
+          }
+        }
+
+        if (w.timer <= 0) {
+          if (w.audible) sfx.throwLaunch();
+          launchTreasure(g, w.lane);
+          g.scene.remove(w.group);
+          g.warnings.splice(i, 1);
+        }
+      }
+    }
+
+    function launchTreasure(g: any, lane: number) {
+      const b = g.boss as Boss;
+      const group = new THREE.Group();
+      const rockMat = new THREE.MeshBasicMaterial({ color: 0x6a4a28 });
+      const rockDarkMat = new THREE.MeshBasicMaterial({ color: 0x3a2a10 });
+
+      const rock = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.9, 1.0), rockMat);
+      group.add(rock);
+      for (let i = 0; i < 3; i++) {
+        const crack = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.15, 0.15), rockDarkMat);
+        crack.position.set(-0.3 + i * 0.3, 0.1 + (i % 2) * 0.2, 0.45);
+        crack.rotation.z = Math.random() * 0.5;
+        group.add(crack);
+      }
+
+      const startX = b ? b.group.position.x + 2 : 2;
+      const startY = b ? b.group.position.y + 8 : 8;
+      const startZ = b ? b.group.position.z - 2 : BOSS_Z - 2;
+
+      group.position.set(startX, startY, startZ);
+      g.scene.add(group);
+
+      g.treasures.push({
+        group, lane,
+        x: startX, y: startY, z: startZ,
+        startZ, startY,
+        t: 0, duration: THROW_FLIGHT,
+        damageResolved: false,
+        landed: false,
+        fadeT: 0,
+      });
+    }
+
+    function updateTreasures(g: any, gdt: number) {
+      for (let i = g.treasures.length - 1; i >= 0; i--) {
+        const c = g.treasures[i];
+        if (c.landed) {
+          c.fadeT += gdt * 2;
+          const mat = (c.group.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial;
+          if (mat) mat.opacity = Math.max(0, 1 - c.fadeT);
+          c.group.scale.setScalar(Math.max(0.01, 1 - c.fadeT * 0.3));
+          if (c.fadeT > 1) {
+            g.scene.remove(c.group);
+            g.treasures.splice(i, 1);
+          }
+          continue;
+        }
+
+        c.t += gdt / c.duration;
+        const p = Math.min(1, c.t);
+
+        const targetX = LANE_X[c.lane];
+        c.x = c.group.position.x + (targetX - c.group.position.x) * 0.15;
+        const targetZ = THROW_LANE_Z;
+        c.z = c.startZ + (targetZ - c.startZ) * p;
+        const arc = Math.sin(p * Math.PI) * 7;
+        c.y = c.startY + (0.8 - c.startY) * p + arc;
+
+        c.group.position.set(c.x, c.y, c.z);
+        c.group.rotation.x += gdt * 5;
+        c.group.rotation.z += gdt * 3;
+
+        if (Math.random() < 0.6) {
+          spawnParticles(g, c.x, c.y, c.z, 1, 0xb8860b, { speed: 1, life: 0.4, size: 0.15, gravity: 3 });
+        }
+
+        if (p >= 0.9 && !c.damageResolved) {
+          c.damageResolved = true;
+          const sameLane = c.lane === g.targetLane;
+          const highEnough = g.y > 1.2;
+          if (sameLane && !highEnough) {
+            if (g.shieldTimer > 0 || g.rage > 0) {
+              spawnParticles(g, targetX, 1, targetZ, 15, g.active.accentBlue, { speed: 6, life: 0.6 });
+            } else if (crash(g)) {
+              spawnParticles(g, targetX, 1, targetZ, 20, 0x8b5a2b, { speed: 8, life: 0.8 });
+            }
+          } else if (sameLane && highEnough) {
+            spawnFloatText(g, "DODGE!", g.active.accentYellow);
+          }
+        }
+
+        if (p >= 1) {
+          c.landed = true;
+          c.fadeT = 0;
+          c.group.position.y = 0.4;
+          sfx.throwLand();
+          spawnParticles(g, targetX, 0.5, THROW_LANE_Z, 14, 0x8b5a2b, { speed: 5, life: 0.6 });
+          spawnParticles(g, targetX, 0.5, THROW_LANE_Z, 8, 0xd9b87a, { speed: 4, life: 0.5 });
+        }
+      }
+    }
+
+    function clearSnapZone(g: any, b: Boss) {
+      if (b.snapZone) { g.scene.remove(b.snapZone); b.snapZone = undefined; }
+    }
+
+    function startSnap(g: any, b: Boss) {
+      b.state = "snapWarn";
+      b.snapLane = g.targetLane;
+      b.stateTimer = Math.max(1.2, 1.6 - 0.1 * g.bossesDefeated);
+      b.snapTotal = b.stateTimer;
+      b.snapResolved = false;
+      clearSnapZone(g, b);
+      const zone = new THREE.Mesh(
+        new THREE.PlaneGeometry(2.6, 3.2),
+        new THREE.MeshBasicMaterial({
+          color: 0xd63c1c, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+        })
+      );
+      zone.rotation.x = -Math.PI / 2;
+      zone.position.set(LANE_X[b.snapLane], 0.06, PLAYER_Z);
+      zone.renderOrder = 6;
+      g.scene.add(zone);
+      b.snapZone = zone;
+      sfx.bossRoar();
+      spawnFloatText(g, "⚠ BITE INCOMING!", g.active.accentRed);
+    }
+
+    function enterStagger(g: any, b: Boss) {
+      b.state = "staggered"; b.staggerTimer = 1.8; b.head.rotation.x = 0.5;
+      sfx.bossStagger();
+      spawnFloatText(g, "STAGGER!", g.active.gold);
+      triggerAutoBite(g);
+    }
+
+    function retreatBoss(g: any) {
+      const b = g.boss as Boss;
+      if (!b) return;
+      clearSnapZone(g, b);
+      sfx.bossRoar();
+      g.warnings.forEach((w: ThrowWarning) => g.scene.remove(w.group)); g.warnings = [];
+      g.treasures.forEach((c: Treasure) => g.scene.remove(c.group)); g.treasures = [];
+      spawnParticles(g, 0, 6, b.group.position.z, 40, 0xd9b87a, { speed: 10, life: 1.2 });
+      g.scene.remove(b.group);
+      g.boss = null;
+      g.distance += 250;
+      while (g.bossSpawnAt < g.distance + 300) g.bossSpawnAt += BOSS_METER;
+      spawnMeat(g, 1, PLAYER_Z - 15);
+      spawnFloatText(g, "MEGA-REX RETREATS! +250m", g.active.accentYellow);
+    }
+
+    function killBoss(g: any) {
+      const b = g.boss as Boss;
+      if (!b) return;
+      b.state = "dying";
+      b.dyingTimer = 1.6;
+      sfx.bossDefeated();
+      g.shake = 1.5;
+      spawnFloatText(g, "BOSS DOWN!", g.active.accentYellow);
+    }
+
+    function finishBossDefeat(g: any) {
+      const b = g.boss as Boss;
+      if (!b) return;
+      sfx.bossDie();
+      g.shake = 2.0;
+      g.distance += 500;
+      g.bossesDefeated++;
+      while (g.bossSpawnAt < g.distance + 300) g.bossSpawnAt += BOSS_METER;
+
+      g.warnings.forEach((w: ThrowWarning) => g.scene.remove(w.group));
+      g.warnings = [];
+      g.treasures.forEach((c: Treasure) => g.scene.remove(c.group));
+      g.treasures = [];
+
+      spawnParticles(g, 0, 6, BOSS_Z, 80, 0xff6a2a, { speed: 18, life: 1.8 });
+      spawnParticles(g, 0, 6, BOSS_Z, 50, 0xffc107, { speed: 15, life: 1.5 });
+      spawnParticles(g, 0, 6, BOSS_Z, 30, 0xffffff, { speed: 10, life: 1.2 });
+
+      for (let i = 0; i < 3; i++) spawnMeat(g, i, PLAYER_Z - 15 - i * 4);
+
+      g.scene.remove(b.group);
+      g.boss = null;
+      spawnFloatText(g, `BOSS ${g.bossesDefeated} DOWN! +500m`, g.active.accentYellow);
+    }
+
+    // ============================================================
+    // SPAWNERS
+    // ============================================================
+    function spawnObstacle(g: any, lane: number, kind: ObKind, z: number) {
+      const group = new THREE.Group();
+      group.position.set(LANE_X[lane], 0, z);
+      let wingL: THREE.Mesh | undefined;
+      let wingR: THREE.Mesh | undefined;
+
+      switch (kind) {
+        case "cactus_small": {
+          const green = newMat("accentGreen"); const flower = newMat("accentRed");
+          const trunk = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.2, 0.5), green); trunk.position.y = 0.6; group.add(trunk);
+          const aL = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.25, 0.35), green); aL.position.set(-0.4, 0.9, 0); group.add(aL);
+          const aLU = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.5, 0.35), green); aLU.position.set(-0.5, 1.15, 0); group.add(aLU);
+          const f = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.15, 0.15), flower); f.position.set(0, 1.25, 0); group.add(f);
+          break;
+        }
+        case "cactus_tall": {
+          const green = newMat("accentGreen"); const flower = newMat("accentRed");
+          const trunk = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.2, 0.5), green); trunk.position.y = 1.1; group.add(trunk);
+          const aL = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.3, 0.4), green); aL.position.set(-0.45, 1.6, 0); group.add(aL);
+          const aLU = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.7, 0.4), green); aLU.position.set(-0.6, 1.9, 0); group.add(aLU);
+          const aR = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.3, 0.4), green); aR.position.set(0.45, 1.2, 0); group.add(aR);
+          const aRU = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.7, 0.4), green); aRU.position.set(0.6, 1.5, 0); group.add(aRU);
+          const f = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), flower); f.position.set(0, 2.3, 0); group.add(f);
+          break;
+        }
+        case "rock": {
+          const brown = newMat("accentBrown"); const dark = newMat("dark");
+          const r1 = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.9, 1.0), brown); r1.position.y = 0.45; group.add(r1);
+          const r2 = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.5, 0.8), dark); r2.position.set(0.3, 1.0, 0); group.add(r2);
+          break;
+        }
+        case "pit": {
+          const holeMat = new THREE.MeshBasicMaterial({ color: 0x1a0e04 });
+          const hole = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 2.4), holeMat);
+          hole.rotation.x = -Math.PI / 2; hole.position.set(0, 0.03, 0); group.add(hole);
+          const fg = newMat("fg");
+          const dTop = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.05, 0.2), fg); dTop.position.set(0, 0.05, -1.1); group.add(dTop);
+          const dBot = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.05, 0.2), fg); dBot.position.set(0, 0.05, 1.1); group.add(dBot);
+          break;
+        }
+        case "spike": {
+          const bone = newMat("light"); const red = newMat("accentRed");
+          const base = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.2, 0.6), bone); base.position.y = 0.1; group.add(base);
+          const cone = new THREE.Mesh(new THREE.ConeGeometry(0.35, 2.6, 4), red); cone.position.y = 1.5; cone.rotation.y = Math.PI / 4; group.add(cone);
+          break;
+        }
+        case "pillar": {
+          const sandstone = new THREE.MeshBasicMaterial({ color: 0xc99862 }); const red = newMat("accentRed");
+          const pillar = new THREE.Mesh(new THREE.BoxGeometry(1.0, 3.0, 1.0), sandstone); pillar.position.y = 1.5; group.add(pillar);
+          const cap = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.3, 1.3), red); cap.position.y = 3.15; group.add(cap);
+          break;
+        }
+        case "ptero_low": case "ptero_high": {
+          const purple = newMat("accentPurple"); const yellow = newMat("accentYellow");
+          const y = kind === "ptero_low" ? 1.6 : 3.4;
+          const body = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.4, 1.0), purple); body.position.y = y; group.add(body);
+          const head = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.3, 0.4), purple); head.position.set(0, y + 0.15, 0.6); group.add(head);
+          const beak = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.15, 0.5), yellow); beak.position.set(0, y + 0.15, 0.9); group.add(beak);
+          const wl = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.1, 0.5), purple); wl.position.set(-0.95, y + 0.1, 0); group.add(wl); wingL = wl;
+          const wr = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.1, 0.5), purple); wr.position.set(0.95, y + 0.1, 0); group.add(wr); wingR = wr;
+          break;
+        }
+      }
+      g.scene.add(group);
+      g.obstacles.push({ group, z, lane, kind, hit: false, wingL, wingR });
+    }
+
+    function spawnMeat(g: any, lane: number, z: number) {
+      const group = new THREE.Group();
+      group.position.set(LANE_X[lane], 1.2, z);
+      const red = newMat("accentRed"); const bone = newMat("light");
+      const ham = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.5, 0.4), red); ham.position.y = 0.2; group.add(ham);
+      const ham2 = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.3, 0.3), red); ham2.position.set(0.1, 0.55, 0); group.add(ham2);
+      const b = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.15, 0.15), bone); b.position.set(0, -0.1, 0); b.rotation.z = 0.3; group.add(b);
+      const knob = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.18), bone); knob.position.set(0.35, -0.2, 0); group.add(knob);
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.7, 1.0, 24),
+        new THREE.MeshBasicMaterial({ color: 0xff2a3a, transparent: true, opacity: 0.5, side: THREE.DoubleSide })
+      );
+      ring.rotation.x = -Math.PI / 2; ring.position.y = -0.9; ring.name = "ring"; group.add(ring);
+      g.scene.add(group);
+      g.meats.push({ group, z, lane, taken: false });
+    }
+
+    function spawnPower(g: any, kind: PowerKind, lane: number, z: number) {
+      const group = new THREE.Group();
+      group.position.set(LANE_X[lane], 1.3, z);
+      const bgMat = new THREE.MeshBasicMaterial({ color: 0x1a1a1a });
+      let colorSlot: keyof Palette = "accentBlue";
+      if (kind === "magnet") colorSlot = "accentRed";
+      if (kind === "slowmo") colorSlot = "accentYellow";
+      const mat = newMat(colorSlot);
+
+      if (kind === "shield") {
+        const s1 = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 0.15), mat); s1.rotation.z = Math.PI / 4; group.add(s1);
+        const s2 = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.2), bgMat); s2.rotation.z = Math.PI / 4; group.add(s2);
+        const base = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.5, 0.15), mat); base.position.y = -0.6; group.add(base);
+      } else if (kind === "magnet") {
+        const u1 = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.8, 0.2), mat); u1.position.set(-0.3, 0, 0); group.add(u1);
+        const u2 = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.8, 0.2), mat); u2.position.set(0.3, 0, 0); group.add(u2);
+        const bottom = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.25, 0.2), mat); bottom.position.y = -0.4; group.add(bottom);
+        const tipL = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.2), bgMat); tipL.position.set(-0.3, 0.5, 0); group.add(tipL);
+        const tipR = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.2), bgMat); tipR.position.set(0.3, 0.5, 0); group.add(tipR);
+      } else {
+        const outer = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.9, 0.1), mat); group.add(outer);
+        const inner = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.15), bgMat); group.add(inner);
+        const hand = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.35, 0.05), mat); hand.position.set(0, 0.15, 0.05); group.add(hand);
+        const handH = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.05, 0.05), mat); handH.position.set(0.1, 0, 0.05); group.add(handH);
+      }
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.7, 1.1, 24),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.4, side: THREE.DoubleSide })
+      );
+      ring.rotation.x = -Math.PI / 2; ring.position.y = -1.0; ring.name = "ring"; group.add(ring);
+      g.scene.add(group);
+      g.powers.push({ group, z, lane, kind, taken: false });
+    }
+
+    function spawnEnemy(g: any, kind: EnemyKind, lane: number, z: number) {
+      const group = new THREE.Group();
+      group.position.set(LANE_X[lane], 0, z);
+      let baseY = 0;
+      if (kind === "raptor") {
+        const green = newMat("accentGreen"); const dark = newMat("dark"); const orange = newMat("accentOrange");
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 1.0), green); body.position.y = 0.7; group.add(body);
+        const head = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.55, 0.55), green); head.position.set(0, 1.25, 0.55); group.add(head);
+        const snout = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.25, 0.4), green); snout.position.set(0, 1.15, 0.95); group.add(snout);
+        const eye = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.05), orange); eye.position.set(0.15, 1.35, 0.83); group.add(eye);
+        const lL = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.55, 0.22), dark); lL.position.set(-0.22, 0.28, 0); group.add(lL);
+        const lR = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.55, 0.22), dark); lR.position.set(0.22, 0.28, 0); group.add(lR);
+        const tail = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.9), green); tail.position.set(0, 0.85, -0.9); group.add(tail);
+      } else if (kind === "bat") {
+        baseY = 2.4;
+        const purple = newMat("accentPurple"); const dark = newMat("dark");
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 0.5), purple); group.add(body);
+        const wl = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.1, 0.4), purple); wl.position.set(-0.6, 0.1, 0); group.add(wl);
+        const wr = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.1, 0.4), purple); wr.position.set(0.6, 0.1, 0); group.add(wr);
+        const eyeL = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.05), dark); eyeL.position.set(-0.1, 0.05, 0.26); group.add(eyeL);
+        const eyeR = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.05), dark); eyeR.position.set(0.1, 0.05, 0.26); group.add(eyeR);
+        group.position.y = baseY;
+      } else {
+        const green = newMat("accentGreen"); const yellow = newMat("accentYellow");
+        for (let s = 0; s < 4; s++) {
+          const c = s % 2 === 0 ? green : yellow;
+          const seg = new THREE.Mesh(new THREE.BoxGeometry(0.7 - s * 0.1, 0.4, 0.7 - s * 0.1), c);
+          seg.position.y = 0.2 + s * 0.4; group.add(seg);
+        }
+        const headS = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.5, 0.6), green); headS.position.y = 2.0; group.add(headS);
+        const eyeL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.05), newMat("dark")); eyeL.position.set(-0.15, 2.1, 0.31); group.add(eyeL);
+        const eyeR = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.05), newMat("dark")); eyeR.position.set(0.15, 2.1, 0.31); group.add(eyeR);
+      }
+      g.scene.add(group);
+
+      const laneStrip = new THREE.Mesh(
+        new THREE.PlaneGeometry(LANE_W - 0.2, 2.5),
+        new THREE.MeshBasicMaterial({
+          color: 0xff6a2a, transparent: true, opacity: 0,
+          depthWrite: false, side: THREE.DoubleSide,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        })
+      );
+      laneStrip.rotation.x = -Math.PI / 2;
+      laneStrip.position.set(LANE_X[lane], 0.02, z);
+      laneStrip.renderOrder = 4;
+      g.scene.add(laneStrip);
+
+      g.enemies.push({
+        group, z, lane, targetLane: lane, locked: false, kind,
+        hit: false, hp: kind === "snake" ? 2 : 1,
+        baseY, phase: Math.random() * 10, dead: false, laneStrip,
+      });
+    }
+
+    loop();
+
+    const onResize = () => {
+      if (!mountRef.current || !gameRef.current) return;
+      const g = gameRef.current;
+      g.camera.aspect = mountRef.current.clientWidth / mountRef.current.clientHeight;
+      g.camera.updateProjectionMatrix();
+      g.renderer.setSize(mountRef.current.clientWidth, mountRef.current.clientHeight);
+    };
+    window.addEventListener("resize", onResize);
+
+    return () => {
+      window.removeEventListener("resize", onResize);
+    };
+  }, [pushScore]);
+
+  const teardown = useCallback(() => {
+    teardownRef.current?.();
+    teardownRef.current = null;
+    const g = gameRef.current;
+    if (g) {
+      g.running = false;
+      cancelAnimationFrame(g.raf);
+      g.renderer.dispose();
+      if (g.renderer.domElement.parentNode) {
+        g.renderer.domElement.parentNode.removeChild(g.renderer.domElement);
+      }
+      gameRef.current = null;
+    }
+  }, []);
+
+  const startGame = useCallback(() => {
+    teardown();
+    if (mountRef.current) mountRef.current.innerHTML = "";
+    if (floatRef.current) floatRef.current.innerHTML = "";
+    if (flashRef.current) flashRef.current.style.opacity = "0";
+    setNewHigh(false);
+    setPaused(false);
+    setHud((h) => ({ ...INITIAL_HUD, best: h.best }));
+    setPhase("running");
+    requestAnimationFrame(() => { teardownRef.current = buildScene() ?? null; });
+  }, [buildScene, teardown]);
+
+  const goMenu = useCallback(() => {
+    teardown();
+    setPaused(false);
+    setPhase("intro");
+  }, [teardown]);
+
+  const togglePause = useCallback(() => {
+    const g = gameRef.current;
+    if (!g || !g.running) return;
+    g.paused = !g.paused;
+    setPaused(g.paused);
+    sfx.pause();
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    setMutedFlag(!isMuted());
+    setMutedState(isMuted());
+    try { localStorage.setItem("dino3d-muted", isMuted() ? "1" : "0"); } catch {}
+  }, []);
+
+  useEffect(() => {
+    return () => { teardown(); };
+  }, [teardown]);
+
+  useEffect(() => {
+    const autoPause = () => {
+      const g = gameRef.current;
+      if (g && g.running && !g.paused) { g.paused = true; setPaused(true); }
+    };
+    const onVis = () => { if (document.hidden) autoPause(); };
+    window.addEventListener("blur", autoPause);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("blur", autoPause);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
+
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (gameRef.current) gameRef.current.keys[e.key] = true;
+      if ([" ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) e.preventDefault();
+      if (e.repeat) return;
+      if (phase === "intro" && (e.key === " " || e.key === "Enter")) startGame();
+      else if (phase === "dead" && (e.key === " " || e.key === "Enter") && performance.now() - deadAtRef.current > 600) startGame();
+      else if (phase === "running" && (e.key === "p" || e.key === "P" || e.key === "Escape")) togglePause();
+      if (e.key === "m" || e.key === "M") toggleMute();
+    };
+    const up = (e: KeyboardEvent) => {
+      if (gameRef.current) gameRef.current.keys[e.key] = false;
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, [phase, startGame, togglePause, toggleMute]);
+
+  if (!mounted) return null;
+
+  // ============================================================
+  // INTRO
+  // ============================================================
+  if (phase === "intro") {
+    return (
+      <main className="relative w-screen h-screen flex flex-col items-center justify-center p-6 overflow-hidden"
+        style={{
+          fontFamily: FONT,
+          background: "linear-gradient(180deg, #ffe7b8 0%, #f7d99c 40%, #e6c88a 100%)",
+        }}>
+        <style>{GLOBAL_CSS}</style>
+        <div className="absolute top-16 right-24 w-24 h-24 rounded-full bg-[#ffe066] opacity-80 blur-sm" />
+        <div className="absolute bottom-32 left-0 right-0 h-20 bg-[#d9b87a] opacity-70"
+          style={{ clipPath: "polygon(0% 100%, 8% 60%, 18% 80%, 30% 40%, 45% 70%, 60% 30%, 75% 65%, 88% 45%, 100% 70%, 100% 100%)" }} />
+        <div className="absolute bottom-24 left-0 right-0 h-16 bg-[#c9a86a] opacity-80"
+          style={{ clipPath: "polygon(0% 100%, 12% 50%, 25% 70%, 42% 35%, 58% 60%, 72% 40%, 90% 65%, 100% 45%, 100% 100%)" }} />
+
+        <div className="text-center relative z-10" style={{ animation: "floaty 3s ease-in-out infinite" }}>
+          <h1 className="text-6xl md:text-8xl font-black leading-none tracking-widest"
+            style={{ color: "#3a2810", textShadow: "4px 4px 0 #ffe7b8, 8px 8px 0 rgba(58,40,16,0.3)" }}>
+            CROC<span className="block text-4xl md:text-5xl mt-2 tracking-[0.3em]" style={{ color: "#4a7c2e" }}>3D</span>
+          </h1>
+          <p className="mt-5 text-xs tracking-[0.4em] opacity-70" style={{ color: "#3a2810" }}>DESERT SURVIVAL</p>
+        </div>
+
+        <div className="mt-7 p-5 max-w-md w-full relative z-10" style={{ ...lightPanel, animation: "popIn 0.4s ease-out" }}>
+          <h2 className="text-sm font-bold mb-3 tracking-widest">CONTROLS</h2>
+
+          <ul className="hidden md:block text-xs md:text-sm space-y-2.5">
+            <li className="flex items-center justify-between"><span><Key>←</Key><Key>→</Key></span><span>SWITCH LANE</span></li>
+            <li className="flex items-center justify-between"><span><Key>SPACE</Key><Key>↑</Key></span><span>JUMP · TWICE = DOUBLE</span></li>
+            <li className="flex items-center justify-between"><span><Key>↓</Key></span><span>SLIDE</span></li>
+            <li className="flex items-center justify-between"><span><Key>P</Key><Key>M</Key></span><span>PAUSE · MUTE</span></li>
+          </ul>
+          <p className="md:hidden text-xs leading-relaxed">
+            TAP left / right = LANE · TAP center = JUMP · TAP the middle band = SLIDE
+          </p>
+
+          <div className="mt-4 pt-3 space-y-1.5 text-[11px] opacity-85" style={{ borderTop: "2px solid #3a2810" }}>
+            <p>🏃 <b>Every 3000m</b> a Mega-Rex <b>chases you from behind</b> — the camera swings over its shoulder so you see it!</p>
+            <p>🪨 He <b>hurls rocks overhead</b> at the lane ahead. Watch the gold warning zones. He also <b>lunges to bite</b> — leave the red lane!</p>
+            <p>🐊 Dodge them all → the croc <b>spins & bites</b> — 1 damage. Max 4 bites; if you stall, <b>he retreats after 40s</b>.</p>
+            <p>🍖 Meat = RAGE mode. ♥ Every hit costs 1 heart then brief invuln.</p>
+          </div>
+        </div>
+
+        <button onClick={startGame}
+          className="mt-8 px-10 py-3 text-base md:text-lg font-black tracking-widest hover:scale-105 transition-transform relative z-10"
+          style={btnStyle("#4a7c2e")}>
+          START ▶
+        </button>
+        <p className="mt-3 text-[10px] tracking-[0.4em] opacity-50 relative z-10" style={{ color: "#3a2810" }}>
+          PRESS SPACE OR ENTER
+        </p>
+        {leaderboard.length > 0 && (
+          <p className="mt-4 text-xs tracking-widest opacity-60 relative z-10" style={{ color: "#3a2810" }}>
+            BEST: {leaderboard[0].score}m
+          </p>
+        )}
+      </main>
+    );
+  }
+
+  // ============================================================
+  // GAME
+  // ============================================================
+  const ragePct = hud.rage / RAGE_DURATION;
+  const rageColor = ragePct <= 0.28 ? "#ff2a3a" : ragePct <= 0.5 ? "#e0a000" : "#4a7c2e";
+  const rageBlinkSpeed = ragePct <= 0.28 ? "0.25s" : ragePct <= 0.5 ? "0.5s" : "1s";
+
+  const ink = hud.night ? "#f0e6d0" : "#3a2810";
+  const paper = hud.night ? "rgba(26,26,48,0.88)" : "rgba(255,244,220,0.92)";
+  const panel: CSSProperties = {
+    border: `2px solid ${ink}`,
+    background: paper,
+    boxShadow: `3px 3px 0 ${ink}`,
+    color: ink,
+    fontFamily: FONT,
+  };
+  const best = Math.max(hud.best, hud.score);
+  const laneInDanger = hud.dangerLanes[hud.lane];
+  const anyDanger = hud.dangerLanes.some(Boolean);
+
+  const chips = [
+    { key: "shield", t: hud.shield, max: 3, icon: "⛨", label: "SHIELD", color: "#1976d2" },
+    { key: "magnet", t: hud.magnet, max: 5, icon: "🧲", label: "MAGNET", color: "#d63c1c" },
+    { key: "slowmo", t: hud.slowmo, max: 3, icon: "⏱", label: "SLOW-MO", color: "#c98a00" },
+  ].filter((c) => c.t > 0);
+
+  const mineIdx = leaderboard.findIndex((e) => e.score === finalScore);
+  const bossHint =
+    hud.bossState === "windup" ? "⚠ WATCH THE GOLD ZONES"
+    : hud.bossState === "throwing" ? "JUMP OR SWITCH LANES!"
+    : hud.bossState === "staggered" ? "★ OPENING! CROC BITES!"
+    : hud.bossState === "snapWarn" ? "⚠ BITE! SWITCH LANE OR JUMP!"
+    : hud.bossState === "snapStrike" ? "SNAP!"
+    : hud.bossState === "dying" ? "☠ HE'S DOWN!"
+    : "STAY READY";
+  const bossTimePct = Math.min(1, hud.bossTime / BOSS_FIGHT_TIME);
+  const isSnap = hud.bossState === "snapWarn" || hud.bossState === "snapStrike";
+
+  return (
+    <main className="relative w-screen h-screen overflow-hidden"
+      style={{ background: hud.night ? "#1a1a30" : "#f7d99c" }}>
+      <style>{GLOBAL_CSS}</style>
+      <div ref={mountRef} className="absolute inset-0" />
+      <div ref={floatRef} className="absolute inset-0 pointer-events-none" />
+
+      <div ref={flashRef} className="absolute inset-0 pointer-events-none z-30"
+        style={{ background: "radial-gradient(ellipse at center, rgba(214,60,28,0) 35%, rgba(214,60,28,0.95) 100%)", opacity: 0 }} />
+
+      {phase === "running" && (
+        <>
+          {hud.lives === 1 && !paused && (
+            <div className="absolute inset-0 pointer-events-none"
+              style={{ boxShadow: "inset 0 0 90px 10px rgba(214,60,28,0.5)", animation: "lowHp 1.2s ease-in-out infinite" }} />
+          )}
+
+          {/* TOP-LEFT */}
+          <div className="absolute top-3 left-3 md:top-5 md:left-5 pointer-events-none select-none flex flex-col gap-2 items-start">
+            <div className="px-3 py-2" style={panel}>
+              <p className="text-[9px] tracking-[0.3em] opacity-70">DISTANCE</p>
+              <p className="text-3xl md:text-4xl font-black tabular-nums leading-none">
+                {String(hud.score).padStart(5, "0")}<span className="text-sm ml-1">m</span>
+              </p>
+              <div className="mt-1.5 flex items-center justify-between gap-4 text-[10px] tracking-widest opacity-80">
+                <span>HI {String(best).padStart(5, "0")}</span>
+                <span>{hud.night ? "☾" : "☀"}</span>
+              </div>
+              <div className="w-full h-1.5 mt-1.5" style={{ background: `${ink}33` }}>
+                <div className="h-full" style={{ width: `${hud.milestoneProgress * 100}%`, background: ink }} />
+              </div>
+            </div>
+
+            <div className="px-3 py-2 w-48" style={{ ...panel, borderColor: "#d63c1c", boxShadow: "3px 3px 0 #d63c1c" }}>
+              <div className="flex items-center justify-between text-[9px] tracking-widest">
+                <span>BOSS IN</span>
+                <span className="font-black" style={{ color: "#d63c1c" }}>{Math.max(0, BOSS_METER - (hud.score % BOSS_METER))}m</span>
+              </div>
+              <div className="w-full h-2 mt-1" style={{ background: `${ink}33` }}>
+                <div className="h-full" style={{ width: `${hud.bossProgress * 100}%`, background: "#d63c1c", transition: "width 0.2s" }} />
+              </div>
+              <p className="text-[8px] tracking-widest opacity-60 mt-1">DEFEATED: {hud.bossesDefeated}</p>
+            </div>
+
+            {hud.rage > 0 && (
+              <div className="px-3 py-2 flex items-center gap-3"
+                style={{ ...panel, borderColor: rageColor, boxShadow: `3px 3px 0 ${rageColor}`, color: rageColor }}>
+                <span className="text-xl leading-none" style={{ animation: `ragePulse ${rageBlinkSpeed} ease-in-out infinite` }}>🍖</span>
+                <div>
+                  <p className="text-[10px] tracking-[0.25em] font-black">{ragePct <= 0.28 ? "RAGE ENDING!" : "RAGE MODE"}</p>
+                  <div className="w-28 h-2 mt-1" style={{ background: "rgba(0,0,0,0.25)" }}>
+                    <div className="h-full" style={{ width: `${ragePct * 100}%`, background: rageColor }} />
+                  </div>
+                </div>
+                <span className="text-sm font-black tabular-nums">{hud.rage.toFixed(1)}s</span>
+              </div>
+            )}
+          </div>
+
+          {/* TOP-RIGHT */}
+          <div className="absolute top-3 right-3 md:top-5 md:right-5 pointer-events-none select-none flex flex-col items-end gap-2 z-50">
+            <div className="flex items-stretch gap-2">
+              <button tabIndex={-1} aria-label="Pause"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={togglePause}
+                className="pointer-events-auto w-10 h-10 flex items-center justify-center text-sm font-black active:translate-y-px"
+                style={panel}>❚❚</button>
+              <button tabIndex={-1} aria-label={muted ? "Unmute" : "Mute"}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={toggleMute}
+                className="pointer-events-auto w-10 h-10 flex items-center justify-center text-base active:translate-y-px"
+                style={panel}>{muted ? "🔇" : "🔊"}</button>
+              <div className="px-3 py-1.5 flex flex-col justify-center gap-1" style={panel}>
+                <div className="flex gap-1">
+                  {[0, 1, 2].map((i) => {
+                    const alive = i < hud.lives;
+                    return (
+                      <span key={`${i}-${alive}`} className={alive ? "" : "heart-lost"}
+                        style={{
+                          fontSize: 26, lineHeight: 1, fontWeight: 900,
+                          color: alive ? "#d63c1c" : ink,
+                          opacity: alive ? 1 : 0.25,
+                        }}>♥</span>
+                    );
+                  })}
+                </div>
+                {hud.invuln > 0 && (
+                  <div title="Protected">
+                    <div className="w-full h-1" style={{ background: `${ink}33` }}>
+                      <div className="h-full" style={{ width: `${(hud.invuln / INVULN_TIME) * 100}%`, background: "#1976d2" }} />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {chips.map((c) => (
+              <div key={c.key} className="px-2.5 py-1.5 flex items-center gap-2"
+                style={{ ...panel, borderColor: c.color, boxShadow: `3px 3px 0 ${c.color}`, color: c.color }}>
+                <span className="text-base leading-none">{c.icon}</span>
+                <div>
+                  <p className={`text-[9px] font-black tracking-widest ${c.t < 1 ? "animate-pulse" : ""}`}>{c.label}</p>
+                  <div className="w-16 h-1.5 mt-0.5" style={{ background: `${c.color}33` }}>
+                    <div className="h-full" style={{ width: `${Math.min(100, (c.t / c.max) * 100)}%`, background: c.color }} />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {hud.bossActive && (
+            <>
+              <div className="absolute inset-x-0 top-0 h-16 pointer-events-none" style={{ background: "linear-gradient(rgba(26,10,4,0.5), transparent)" }} />
+              <div className="absolute inset-x-0 bottom-0 h-16 pointer-events-none" style={{ background: "linear-gradient(transparent, rgba(26,10,4,0.5))" }} />
+            </>
+          )}
+          {hud.bossState === "staggered" && (
+            <div className="absolute inset-0 pointer-events-none"
+              style={{ boxShadow: "inset 0 0 120px 20px rgba(255,193,7,0.4)", animation: "ragePulse 0.4s ease-in-out infinite" }} />
+          )}
+
+          {/* TOP-CENTER: boss */}
+          {hud.bossActive && (
+            <div className="absolute top-3 md:top-5 left-1/2 -translate-x-1/2 pointer-events-none select-none flex flex-col items-center gap-2">
+              <div className="px-4 py-2 w-56 md:w-72" style={panel}>
+                <p className="text-[10px] tracking-[0.3em] text-center font-black">
+                  ☠ MEGA-REX · HP {hud.bossHp}/{hud.bossMaxHp}
+                </p>
+                <div className="flex gap-1 mt-1.5">
+                  {Array.from({ length: hud.bossMaxHp }).map((_, i) => (
+                    <div key={i} className="h-3 flex-1"
+                      style={{ border: `2px solid ${ink}`, background: i < hud.bossHp ? "#d63c1c" : "transparent" }} />
+                  ))}
+                </div>
+                <p className="mt-1.5 text-[10px] tracking-[0.2em] text-center font-black"
+                  style={{ color: hud.bossState === "staggered" ? "#c98a00" : ink }}>{bossHint}</p>
+                <div className="flex items-center gap-2 mt-1">
+                  <span className="text-[8px] tracking-widest opacity-70">ESCAPES</span>
+                  <div className="flex-1 h-1.5" style={{ background: `${ink}33` }}>
+                    <div className="h-full" style={{ width: `${bossTimePct * 100}%`, background: bossTimePct < 0.25 ? "#d63c1c" : ink }} />
+                  </div>
+                  <span className="text-[9px] font-black tabular-nums">{Math.ceil(hud.bossTime)}s</span>
+                </div>
+              </div>
+
+              {anyDanger && (
+                <div className="px-3 py-2 text-center"
+                  style={{
+                    ...panel,
+                    borderColor: "#d63c1c",
+                    boxShadow: "3px 3px 0 #d63c1c",
+                    background: laneInDanger ? "rgba(214,60,28,0.95)" : paper,
+                    color: laneInDanger ? "#fff4dc" : ink,
+                  }}>
+                  <p className="text-[11px] md:text-xs font-black tracking-[0.2em] animate-pulse">
+                    {laneInDanger ? (isSnap ? "⚠ BITE INCOMING — MOVE!" : "⚠ ROCK INCOMING AHEAD!") : "✓ YOUR LANE IS SAFE"}
+                  </p>
+                  <div className="flex gap-1.5 mt-1.5 justify-center">
+                    {hud.dangerLanes.map((d, i) => (
+                      <div key={i} className="w-14 h-5 flex items-center justify-center text-[9px] font-black"
+                        style={{
+                          background: d ? "#ffc107" : "#4a7c2e",
+                          color: d ? "#3a2810" : "#fff4dc",
+                          outline: i === hud.lane ? `2px solid ${laneInDanger ? "#fff4dc" : ink}` : undefined,
+                          outlineOffset: 1,
+                        }}>
+                        {d ? (isSnap ? "🦖 BITE" : "🪨 ROCK") : "SAFE"}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {hud.biteAnimating && (
+                <p className="px-4 py-2 text-xl font-black"
+                  style={{
+                    background: "#d63c1c", color: "#fff4dc",
+                    border: `2px solid ${ink}`, boxShadow: `3px 3px 0 ${ink}`,
+                    fontFamily: FONT,
+                  }}>
+                  🐊 TURN & CHOMP!
+                </p>
+              )}
+            </div>
+          )}
+
+          {hud.countdown > 0 && !paused && (
+            <div className="absolute inset-0 z-40 flex flex-col items-center justify-center pointer-events-none"
+              style={{ fontFamily: FONT }}>
+              <p className="text-xs md:text-sm tracking-[0.5em] font-black"
+                style={{ color: "#fff4dc", textShadow: "2px 2px 0 #3a2810" }}>GET READY</p>
+              <p key={hud.countdown} className="text-8xl md:text-9xl font-black"
+                style={{
+                  color: "#fff4dc",
+                  textShadow: "5px 5px 0 #3a2810, 0 0 30px rgba(0,0,0,0.35)",
+                  animation: `countPop ${COUNTDOWN_STEP}s ease-out forwards`,
+                }}>
+                {hud.countdown}
+              </p>
+            </div>
+          )}
+
+          <div className="absolute bottom-4 inset-x-0 hidden md:flex justify-center pointer-events-none"
+            style={{ animation: "hintFade 10s forwards" }}>
+            <div className="px-4 py-2 flex items-center gap-5 text-[11px] font-bold tracking-widest" style={panel}>
+              <span><Key>←</Key><Key>→</Key> LANE</span>
+              <span><Key>SPACE</Key> JUMP ×2</span>
+              <span><Key>↓</Key> SLIDE</span>
+              <span><Key>P</Key> PAUSE</span>
+            </div>
+          </div>
+          <div className="absolute inset-x-0 bottom-[42%] md:hidden flex justify-center pointer-events-none"
+            style={{ animation: "hintFade 8s forwards" }}>
+            <div className="px-3 py-1.5 text-[10px] font-bold tracking-widest text-center" style={panel}>
+              ◀ ▶ LANE · CENTER JUMP · MIDDLE BAND SLIDE
+            </div>
+          </div>
+
+          {hud.rage > 0 && (
+            <div className="absolute inset-0 pointer-events-none"
+              style={{
+                boxShadow: `inset 0 0 ${ragePct <= 0.28 ? 160 : 100}px 30px ${ragePct <= 0.28 ? "rgba(255,42,58,0.5)" : ragePct <= 0.5 ? "rgba(245,180,0,0.35)" : "rgba(214,60,28,0.25)"}`,
+                animation: ragePct <= 0.28 ? "ragePulse 0.5s ease-in-out infinite" : undefined,
+              }} />
+          )}
+
+          <div className="absolute inset-x-0 bottom-0 h-[40%] grid grid-cols-3 md:hidden select-none">
+            <button className="touch-none"
+              onPointerDown={() => gameRef.current && (gameRef.current.keys["ArrowLeft"] = true)}
+              onPointerUp={() => gameRef.current && (gameRef.current.keys["ArrowLeft"] = false)} />
+            <button className="touch-none"
+              onPointerDown={() => gameRef.current && (gameRef.current.keys[" "] = true)}
+              onPointerUp={() => gameRef.current && (gameRef.current.keys[" "] = false)} />
+            <button className="touch-none"
+              onPointerDown={() => gameRef.current && (gameRef.current.keys["ArrowRight"] = true)}
+              onPointerUp={() => gameRef.current && (gameRef.current.keys["ArrowRight"] = false)} />
+          </div>
+          <div className="absolute inset-x-0 top-[35%] bottom-[35%] md:hidden select-none pointer-events-none">
+            <div className="absolute inset-0 flex items-center justify-center">
+              <button className="w-full h-full touch-none pointer-events-auto"
+                onPointerDown={() => gameRef.current && (gameRef.current.keys["ArrowDown"] = true)}
+                onPointerUp={() => gameRef.current && (gameRef.current.keys["ArrowDown"] = false)} />
+            </div>
+          </div>
+        </>
+      )}
+
+      {paused && phase === "running" && (
+        <div className="absolute inset-0 z-[60] flex items-center justify-center p-4"
+          style={{ background: "rgba(26,16,8,0.55)", backdropFilter: "blur(2px)" }}>
+          <div className="p-6 md:p-8 text-center w-[min(92vw,22rem)]" style={{ ...lightPanel, animation: "popIn 0.2s ease-out" }}>
+            <h2 className="text-3xl md:text-4xl font-black tracking-[0.3em]">PAUSED</h2>
+            <div className="mt-6 flex flex-col gap-3">
+              <button onClick={togglePause}
+                className="px-6 py-2.5 font-black tracking-widest text-sm hover:-translate-y-0.5 transition-transform"
+                style={btnStyle("#4a7c2e")}>▶ RESUME</button>
+              <button onClick={startGame}
+                className="px-6 py-2.5 font-black tracking-widest text-sm hover:-translate-y-0.5 transition-transform"
+                style={btnStyle("#3a2810", "#4a7c2e")}>↻ RESTART</button>
+              <button onClick={goMenu}
+                className="px-6 py-2.5 font-black tracking-widest text-sm hover:-translate-y-0.5 transition-transform"
+                style={btnStyle("#8b5a2b")}>⌂ MENU</button>
+            </div>
+            <p className="mt-5 text-[10px] tracking-[0.3em] opacity-60">P / ESC TO RESUME · M TO {muted ? "UNMUTE" : "MUTE"}</p>
+          </div>
+        </div>
+      )}
+
+      {phase === "dead" && (
+        <div className="absolute inset-0 bg-[#fff4dc] flex flex-col items-center justify-center z-50 p-4"
+          style={{ fontFamily: FONT, color: "#3a2810" }}>
+          <h2 className="text-4xl md:text-6xl font-black tracking-widest" style={{ animation: "popIn 0.35s ease-out" }}>G A M E  O V E R</h2>
+          <div className="mt-6 px-8 py-4 text-center" style={{ ...lightPanel, boxShadow: "4px 4px 0 #3a2810" }}>
+            <p className="text-[10px] tracking-[0.4em] opacity-60">DISTANCE</p>
+            <p className="text-5xl font-black tabular-nums">{String(finalScore).padStart(5, "0")}<span className="text-lg ml-1">m</span></p>
+            {hud.bossesDefeated > 0 && (
+              <p className="mt-1 text-xs tracking-widest" style={{ color: "#d63c1c" }}>☠ {hud.bossesDefeated} BOSS{hud.bossesDefeated > 1 ? "ES" : ""} DEFEATED</p>
+            )}
+            {newHigh && <p className="mt-1 text-xs tracking-widest animate-pulse" style={{ color: "#d63c1c" }}>★ NEW HIGH SCORE ★</p>}
+          </div>
+          {leaderboard.length > 0 && (
+            <div className="mt-6 p-4 w-full max-w-xs" style={{ border: "2px solid #3a2810", background: "#e6c88a" }}>
+              <h3 className="text-xs tracking-widest font-bold mb-2 pb-1" style={{ borderBottom: "1px solid #3a2810" }}>TOP 5</h3>
+              <ol className="text-xs space-y-1">
+                {leaderboard.map((entry, i) => (
+                  <li key={i} className="flex justify-between px-1"
+                    style={i === mineIdx ? { background: "#3a2810", color: "#fff4dc", fontWeight: 900 } : undefined}>
+                    <span>#{i + 1} · {String(entry.score).padStart(4, "0")}m{i === mineIdx ? "  ◀ YOU" : ""}</span>
+                    <span className="opacity-60">{entry.date}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+          <div className="mt-8 flex gap-4">
+            <button onClick={startGame}
+              className="px-8 py-3 text-sm md:text-base font-black tracking-widest hover:scale-105 transition-transform"
+              style={btnStyle("#3a2810", "#4a7c2e")}>
+              ↻ RESTART
+            </button>
+            <button onClick={goMenu}
+              className="px-6 py-3 text-sm md:text-base font-black tracking-widest hover:scale-105 transition-transform"
+              style={btnStyle("#8b5a2b")}>
+              ⌂ MENU
+            </button>
+          </div>
+          <p className="mt-4 text-[10px] tracking-[0.4em] opacity-40">PRESS SPACE</p>
+        </div>
+      )}
+    </main>
+  );
+}
