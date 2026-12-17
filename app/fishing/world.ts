@@ -42,6 +42,16 @@ export function inLake(x: number, z: number, margin = 0): boolean {
   return Math.hypot(u, v) < lakeMul(Math.atan2(v, u)) - margin / 45;
 }
 
+/**
+ * Spots on the lake where other players' platforms appear (the same list on every client).
+ * Only spots with open water around them are used.
+ */
+const SITE_CANDIDATES: [number, number][] = [
+  [-26, -10], [26, -12], [-40, -30], [40, -30], [-18, -36], [18, -38], [-8, -52], [10, -54], [-52, -14], [52, -16], [-30, -50], [32, -50],
+];
+export const SITES = SITE_CANDIDATES.filter(([x, z]) => inLake(x, z, 8)).slice(0, 8).map(([x, z]) => ({ x, z }));
+export const SITE_COUNT = SITES.length;
+
 function rng(seed: number) {
   return () => {
     seed = (seed + 0x6d2b79f5) | 0;

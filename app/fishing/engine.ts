@@ -1,7 +1,9 @@
 import * as THREE from "three";
 import { pickSpecies, SPECIES, type Species } from "./species";
 import { buildFish, disposeObject, type FishRig } from "./fishModel";
-import { buildWorld, waveH, inLake, LAKE } from "./world";
+import { buildWorld, waveH, inLake, LAKE, SITES } from "./world";
+import { createPeers, PIER } from "./peers";
+import type { Peer } from "./multiplayer";
 
 export type HintTone = "normal" | "alert" | "warn";
 
@@ -24,6 +26,10 @@ export interface EngineCallbacks {
   /** Id of the aquarium fish the crosshair is pointing at (or null). */
   onTankFocus(id: string | null): void;
   onMeters(m: Meters): void;
+  /** where the player stands (site = platform being visited, null = own pier); sent to other players */
+  onPose(p: { site: number | null; ox: number; oz: number; yaw: number }): void;
+  /** the name of the angler whose spot is being visited, or null when back home */
+  onSpot(name: string | null): void;
 }
 
 export interface Engine {
@@ -44,6 +50,11 @@ export interface Engine {
   releaseCatch(): boolean;
   /** Smoothly turn to face the aquarium, or back to the pond. */
   toggleAquariumView(): void;
+  /** Other players currently on the lake (a platform appears for each) and which site is the local player's. */
+  setPeers(peers: Peer[], mySite: number): void;
+  /** Walk over to another angler's platform. Only possible when not mid-cast. */
+  visitPeer(id: string): boolean;
+  goHome(): void;
 }
 
 export interface TankItem {
@@ -771,6 +782,42 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     }
   }
 
+  // ---- other players: platforms that rise out of the lake + anglers standing on them
+  const peers = createPeers(scene, {
+    onAppear: (x, z) => {
+      splash(x, 0.05, z, 18, 1.4);
+      spawnRipple(x, z, 6, 2);
+    },
+  });
+  let poseT = 0;
+  let lastPeers: Peer[] = [];
+  function goHome() {
+    if (spot === null) return;
+    spot = null;
+    EYE.set(0, 2.05, 3.2);
+    yaw = 0;
+    turnTo = null;
+    vx = 0;
+    vz = 0;
+    shake = Math.max(shake, 0.3);
+    cb.onSpot(null);
+  }
+  function visitPeer(id: string) {
+    const peer = lastPeers.find((p) => p.id === id);
+    const site = peer ? SITES[peer.site] : undefined;
+    if (!peer || !site || phase !== "idle" || toss) return false;
+    spot = peer.site;
+    EYE.set(site.x, 2.05, site.z + 1.1);
+    yaw = Math.atan2(-(LAKE.cx - EYE.x), -(LAKE.cz - EYE.z)); // look out over the lake
+    pitch = -0.12;
+    turnTo = null;
+    vx = 0;
+    vz = 0;
+    shake = Math.max(shake, 0.3);
+    cb.onSpot(peer.name);
+    return true;
+  }
+
   const ray = new THREE.Raycaster();
   const screenCenter = new THREE.Vector2(0, 0);
   let focusedId: string | null = null;
@@ -867,7 +914,8 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
   const keys = new Set<string>();
   const up: Upgrades = { rod: 1, line: 1, bait: 1 };
   let turnTo: number | null = null;
-  const isFacingTank = () => Math.cos(yaw) < -0.35;
+  let spot: number | null = null; // platform site being visited, null = the home pier
+  const isFacingTank = () => spot === null && Math.cos(yaw) < -0.35;
 
   const bait = { active: false, x: 0, z: 0, y: 0, settled: 0, occupant: null as Fish | null, sink: 0, sinkTarget: 0, kick: 0, moving: false, moveT: 0 };
   const fishes: Fish[] = [];
@@ -1072,7 +1120,8 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     const d = clamp(d0 * (1 + clamp(pitch, -0.3, 0.5) * 0.35), 4, 34);
     const tx = EYE.x - Math.sin(yaw) * d;
     const tz = EYE.z - Math.cos(yaw) * d;
-    const valid = inLake(tx, tz, 2) && tz < 7.5 && (Math.abs(tx) > 1.7 || tz < 0.5);
+    const valid =
+      inLake(tx, tz, 2) && tz < 7.5 && (Math.abs(tx) > 1.7 || tz < 0.5) && !peers.platformCenters().some((c) => Math.hypot(tx - c.x, tz - c.z) < 3.4);
     swingT = 0.2;
     if (!valid) {
       cb.onToast("Aim at open water!");
@@ -1789,8 +1838,10 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     const ease = 1 - Math.exp(-dt * 10);
     vx += (wantX - vx) * ease;
     vz += (wantZ - vz) * ease;
-    EYE.x = clamp(EYE.x + vx * dt, WALK.minX, WALK.maxX);
-    EYE.z = clamp(EYE.z + vz * dt, WALK.minZ, WALK.maxZ);
+    const site = spot !== null ? SITES[spot] : undefined;
+    const wb = site ? { minX: site.x - 1.9, maxX: site.x + 1.9, minZ: site.z - 1.3, maxZ: site.z + 1.3 } : WALK;
+    EYE.x = clamp(EYE.x + vx * dt, wb.minX, wb.maxX);
+    EYE.z = clamp(EYE.z + vz * dt, wb.minZ, wb.maxZ);
     const moving = Math.hypot(vx, vz);
     walkT += dt * moving * 2.6;
     if (turnTo !== null) {
@@ -1820,6 +1871,17 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     updateLine();
     updateTank(dt);
     updateSell(dt);
+    peers.update(dt, camera.position);
+    poseT += dt;
+    if (poseT > 0.2) {
+      poseT = 0;
+      const s = spot !== null ? SITES[spot] : undefined;
+      cb.onPose(
+        s
+          ? { site: spot, ox: EYE.x - s.x, oz: EYE.z - s.z, yaw }
+          : { site: null, ox: (EYE.x - PIER.x) / 0.5, oz: (EYE.z - PIER.z) / 2, yaw },
+      );
+    }
     updateCatchAct(dt);
     updateToss(dt);
     if (turnBackT > 0) {
@@ -1879,10 +1941,22 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     sellTankFish,
     sellCatch: () => startCatchAct("sell"),
     releaseCatch: () => startCatchAct("release"),
+    setPeers(list, mySite) {
+      lastPeers = list;
+      peers.set(list, mySite);
+      if (spot !== null && !list.some((p) => p.site === spot)) {
+        goHome(); // the host left
+        cb.onToast("The angler you were visiting left the lake.");
+      }
+    },
+    visitPeer,
+    goHome,
     toggleAquariumView() {
+      if (spot !== null) return; // the aquarium stays at your own pier
       turnTo = Math.cos(yaw) < 0 ? 0 : Math.PI;
     },
     dispose() {
+      peers.dispose();
       cancelAnimationFrame(raf);
       window.clearTimeout(fallbackTimer);
       ro.disconnect();

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createEngine, type Engine, type HintTone, type Meters } from "../fishing/engine";
 import { RARITY_COLOR, SPECIES, formatWeight, type Species } from "../fishing/species";
+import { joinLake, type Peer } from "../fishing/multiplayer";
 import Shop from "./Shop";
 import type { AquariumItem, Journal, MeData } from "../lib/meTypes";
 import type { ShopUpgrade, Tiers, UpgradeKindName } from "../lib/shopTypes";
@@ -37,6 +38,15 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
   const [coinPop, setCoinPop] = useState<{ n: number; key: number } | null>(null);
   const aquariumRef = useRef<AquariumItem[]>(me.aquarium);
   const capacityRef = useRef(me.capacity);
+  // shared lake (other players over Supabase Realtime)
+  const lakeRef = useRef<ReturnType<typeof joinLake> | null>(null);
+  const peersRef = useRef<Peer[]>([]);
+  const mySiteRef = useRef(0);
+  const [peers, setPeers] = useState<Peer[]>([]);
+  const [visiting, setVisiting] = useState<string | null>(null);
+  const [showVisit, setShowVisit] = useState(false);
+  const showVisitRef = useRef(false);
+  const [flash, setFlash] = useState(false);
   const tossing = useRef(false);
   const pendingFish = useRef<AquariumItem | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
@@ -270,6 +280,12 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
         showToast("Added to your aquarium!");
       },
       onTankFocus: (id) => setFocusId(id),
+      onPose: (p) => lakeRef.current?.setPose({ at: p.site ?? mySiteRef.current, ox: p.ox, oz: p.oz, yaw: p.yaw }),
+      onSpot: (name) => {
+        setVisiting(name);
+        setFlash(true); // quick fade-in when you arrive somewhere
+        window.setTimeout(() => setFlash(false), 40);
+      },
       onActiveChange: (a) => {
         setActive(a);
         if (a) setStarted(true);
@@ -300,6 +316,7 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
     });
     engineRef.current = engine;
     engine.setAquarium(aquariumRef.current, capacityRef.current); // a re-created engine must get the fish too
+    engine.setPeers(peersRef.current, mySiteRef.current);
     applyUpgrades(me.catalog, me.tiers); // starter gear or whatever the account owns
     return () => {
       window.clearTimeout(toastTimer.current);
@@ -307,6 +324,29 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
       engineRef.current = null;
     };
   }, [showToast, applyUpgrades, finishSale, me]);
+
+  // join the shared lake: other players appear as platforms you can visit
+  useEffect(() => {
+    const lake = joinLake(
+      { id: me.playerId, name: `Angler-${me.playerId.slice(-4)}` },
+      {
+        onPeers: (list, mySite) => {
+          peersRef.current = list;
+          mySiteRef.current = mySite;
+          setPeers(list);
+          engineRef.current?.setPeers(list, mySite);
+        },
+        onStatus: (st) => {
+          if (st === "unavailable") showToast("Shared lake unavailable — fishing solo.");
+        },
+      },
+    );
+    lakeRef.current = lake;
+    return () => {
+      lake.leave();
+      lakeRef.current = null;
+    };
+  }, [me.playerId, showToast]);
 
   useEffect(() => {
     resultRef.current = result;
@@ -326,6 +366,29 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return; // don't hijack typing
+      if (showVisitRef.current) {
+        // visit menu open: a number picks an angler, V / Esc closes
+        if (e.code.startsWith("Digit")) {
+          const target = peersRef.current[Number(e.code.slice(5)) - 1];
+          if (target && engineRef.current?.visitPeer(target.id)) {
+            showVisitRef.current = false;
+            setShowVisit(false);
+          } else if (target) showToast("Finish your cast first, then visit.");
+        } else if (e.code === "KeyV" || e.code === "Escape") {
+          showVisitRef.current = false;
+          setShowVisit(false);
+        }
+        return;
+      }
+      if (e.code === "KeyV" && peersRef.current.length && !askRef.current) {
+        showVisitRef.current = true;
+        setShowVisit(true);
+        return;
+      }
+      if (e.code === "KeyH") {
+        engineRef.current?.goHome();
+        return;
+      }
       if (askRef.current) {
         // confirmation open: only answer it
         if (e.code === "KeyY" || e.code === "Enter") confirmAsk();
@@ -366,7 +429,7 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [keepFish, confirmAsk]);
+  }, [keepFish, confirmAsk, showToast]);
 
   const focusFish = focusId ? aquarium.find((f) => f.id === focusId) : undefined;
   const focusSpecies = focusFish ? SPECIES.find((sp) => sp.id === focusFish.speciesId) : undefined;
@@ -391,6 +454,10 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
           <div className="pointer-events-none absolute top-4 left-4 text-xs leading-5 text-white/90" style={{ textShadow: "0 1px 3px #000" }}>
             <div>Species {caughtSpecies}/{SPECIES.length} · Fish caught {totalCaught} · ◎ {coins}</div>
             <div className="text-white/60">J journal · T turn to aquarium ({aquarium.length}/{capacity}) · U shop · M {muted ? "unmute" : "mute"} · Esc pause</div>
+            <div className="text-white/60">
+              {peers.length ? `V visit an angler (${peers.length} on the lake)` : "Lake: just you — a platform appears when someone joins"}
+              {visiting ? " · H go home" : ""}
+            </div>
           </div>
 
           {toast && (
@@ -511,6 +578,34 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
           <div className="mt-1 text-[11px] text-sky-300">F sell · R release (both ask first)</div>
         </div>
       )}
+
+      {visiting && (
+        <div className="pointer-events-none absolute top-24 left-1/2 -translate-x-1/2 rounded bg-black/60 px-4 py-2 text-xs text-sky-200">
+          Visiting {visiting}&apos;s spot · <b>H</b> to go home
+        </div>
+      )}
+
+      {showVisit && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/40">
+          <div className="w-72 rounded-xl border border-sky-300/40 bg-black/85 px-5 py-4 backdrop-blur">
+            <div className="text-center text-[11px] tracking-widest text-sky-300/80 uppercase">Anglers on the lake</div>
+            <ul className="mt-2 space-y-1 text-sm">
+              {peers.slice(0, 9).map((p, i) => (
+                <li key={p.id} className="flex items-center justify-between rounded bg-white/5 px-3 py-1.5">
+                  <span>{p.name}</span>
+                  <span className="rounded border border-white/30 px-1.5 text-xs">{i + 1}</span>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-3 text-center text-[11px] text-white/60">Press a number to walk to their spot · V / Esc to close</div>
+          </div>
+        </div>
+      )}
+
+      <div
+        className="pointer-events-none absolute inset-0 z-30 bg-black"
+        style={{ opacity: flash ? 1 : 0, transition: flash ? "none" : "opacity 700ms ease-out" }}
+      />
 
       {/* ---------- sell / release confirmation ---------- */}
       {ask && (() => {

@@ -14,6 +14,7 @@ export async function GET() {
   ]);
   return NextResponse.json({
     signedIn: true,
+    playerId: player.id,
     email: user.email ?? null,
     coins: player.coins,
     journal,

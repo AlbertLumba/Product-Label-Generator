@@ -13,6 +13,8 @@ export type Journal = Record<string, { count: number; best: number }>;
 /** What /api/me returns for a signed-in player. */
 export interface MeData {
   signedIn: true;
+  /** internal player id (shown to other players only as a short tag) */
+  playerId: string;
   email: string | null;
   coins: number;
   journal: Journal;
