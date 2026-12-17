@@ -15,6 +15,7 @@ export async function GET() {
   return NextResponse.json({
     signedIn: true,
     playerId: player.id,
+    username: player.name === "Angler" ? null : player.name,
     email: user.email ?? null,
     coins: player.coins,
     journal,

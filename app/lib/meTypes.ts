@@ -15,6 +15,8 @@ export interface MeData {
   signedIn: true;
   /** internal player id (shown to other players only as a short tag) */
   playerId: string;
+  /** public name shown to other players; null until the player picks one */
+  username: string | null;
   email: string | null;
   coins: number;
   journal: Journal;

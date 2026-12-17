@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createEngine, type Engine, type HintTone, type Meters } from "../fishing/engine";
 import { RARITY_COLOR, SPECIES, formatWeight, type Species } from "../fishing/species";
 import { joinLake, type Peer } from "../fishing/multiplayer";
+import { peerColorCss } from "../fishing/peers";
 import Shop from "./Shop";
 import type { AquariumItem, Journal, MeData } from "../lib/meTypes";
 import type { ShopUpgrade, Tiers, UpgradeKindName } from "../lib/shopTypes";
@@ -47,6 +48,11 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
   const [showVisit, setShowVisit] = useState(false);
   const showVisitRef = useRef(false);
   const [flash, setFlash] = useState(false);
+  const [username, setUsername] = useState<string | null>(me.username);
+  const [nameInput, setNameInput] = useState(me.username ?? "");
+  const [nameErr, setNameErr] = useState("");
+  const [nameBusy, setNameBusy] = useState(false);
+  const [editingName, setEditingName] = useState(false);
   const tossing = useRef(false);
   const pendingFish = useRef<AquariumItem | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
@@ -327,8 +333,9 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
 
   // join the shared lake: other players appear as platforms you can visit
   useEffect(() => {
+    if (!username) return; // pick a name first
     const lake = joinLake(
-      { id: me.playerId, name: `Angler-${me.playerId.slice(-4)}` },
+      { id: me.playerId, name: username, tank: aquariumRef.current.map((f) => ({ speciesId: f.speciesId, kg: f.kg })) },
       {
         onPeers: (list, mySite) => {
           peersRef.current = list;
@@ -346,7 +353,37 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
       lake.leave();
       lakeRef.current = null;
     };
-  }, [me.playerId, showToast]);
+  }, [me.playerId, username, showToast]);
+
+  // keep my aquarium on other players' screens in sync with the fish I own
+  useEffect(() => {
+    const id = window.setTimeout(() => lakeRef.current?.setTank(aquarium.map((f) => ({ speciesId: f.speciesId, kg: f.kg }))), 600);
+    return () => window.clearTimeout(id);
+  }, [aquarium]);
+
+  const saveName = async () => {
+    setNameBusy(true);
+    setNameErr("");
+    try {
+      const res = await fetch("/api/profile", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: nameInput }),
+      });
+      const data = (await res.json()) as { username?: string; error?: string };
+      if (!res.ok || !data.username) {
+        setNameErr(data.error ?? "Couldn't save that name.");
+        return;
+      }
+      setUsername(data.username);
+      setNameInput(data.username);
+      setEditingName(false);
+    } catch {
+      setNameErr("Couldn't reach the server.");
+    } finally {
+      setNameBusy(false);
+    }
+  };
 
   useEffect(() => {
     resultRef.current = result;
@@ -458,6 +495,16 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
               {peers.length ? `V visit an angler (${peers.length} on the lake)` : "Lake: just you — a platform appears when someone joins"}
               {visiting ? " · H go home" : ""}
             </div>
+          </div>
+
+          {/* ---------- who is on the lake ---------- */}
+          <div className="pointer-events-none absolute top-4 right-4 w-56 space-y-1.5" style={{ textShadow: "0 1px 3px #000" }}>
+            <div className="text-right text-[10px] tracking-[0.2em] text-white/60 uppercase">On the lake · {peers.length + 1}</div>
+            <Roster id={me.playerId} name={username ?? "…"} status={visiting ? `visiting ${visiting}` : "at their pier"} you />
+            {peers.slice(0, 9).map((p, i) => {
+              const host = p.at === p.site ? null : peers.find((q) => q.site === p.at)?.name ?? "you";
+              return <Roster key={p.id} id={p.id} name={p.name} status={host ? `visiting ${host}` : "at their pier"} hotkey={i + 1} />;
+            })}
           </div>
 
           {toast && (
@@ -592,7 +639,10 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
             <ul className="mt-2 space-y-1 text-sm">
               {peers.slice(0, 9).map((p, i) => (
                 <li key={p.id} className="flex items-center justify-between rounded bg-white/5 px-3 py-1.5">
-                  <span>{p.name}</span>
+                  <span className="flex items-center gap-2">
+                    <span className="inline-block h-3 w-3 rounded-full" style={{ background: peerColorCss(p.id) }} />
+                    {p.name}
+                  </span>
                   <span className="rounded border border-white/30 px-1.5 text-xs">{i + 1}</span>
                 </li>
               ))}
@@ -664,7 +714,51 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
               <li>a catch stays on screen until you choose: <b className="text-sky-300">K</b> keep · <b className="text-sky-300">F</b> sell · <b className="text-sky-300">R</b> release (clicking does nothing; sell and release ask <b className="text-sky-300">Y</b>/<b className="text-sky-300">N</b> first). Same keys sell / release the aquarium fish you look at · <b className="text-sky-300">T</b> turn to your aquarium (walk up to it to see the fish close) · <b className="text-sky-300">U</b> shop · <b className="text-sky-300">J</b> journal · <b className="text-sky-300">M</b> mute · <b className="text-sky-300">Esc</b> pause</li>
             </ul>
 
-            <div className="mx-auto mt-6 flex max-w-sm items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/5 p-3 text-left text-xs">
+            <div className="mx-auto mt-6 max-w-sm rounded-lg border border-sky-300/30 bg-sky-400/10 p-3 text-left text-xs">
+              {username && !editingName ? (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="flex items-center gap-2 truncate text-white/80">
+                    <span className="inline-block h-3 w-3 shrink-0 rounded-full" style={{ background: peerColorCss(me.playerId) }} />
+                    Playing as <b className="text-sky-200">{username}</b>
+                  </span>
+                  <button className="shrink-0 text-white/60 underline hover:text-white" onClick={() => setEditingName(true)}>
+                    Change
+                  </button>
+                </div>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void saveName();
+                  }}
+                >
+                  <label className="mb-1 block text-[11px] tracking-widest text-sky-200 uppercase">
+                    {username ? "New username" : "Pick a username"}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      value={nameInput}
+                      onChange={(e) => setNameInput(e.target.value.replace(/[^A-Za-z0-9_]/g, "").slice(0, 16))}
+                      placeholder="e.g. RiverRed"
+                      maxLength={16}
+                      autoFocus
+                      className="min-w-0 flex-1 rounded border border-white/20 bg-black/40 px-2 py-1.5 text-sm text-white outline-none focus:border-sky-300"
+                    />
+                    <button
+                      type="submit"
+                      disabled={nameBusy || nameInput.length < 3}
+                      className="rounded bg-sky-400 px-3 py-1.5 font-bold text-black disabled:opacity-40"
+                    >
+                      {nameBusy ? "…" : "Save"}
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-white/50">3–16 letters, numbers or _. Other anglers see this on the lake.</p>
+                  {nameErr && <p className="mt-1 text-[11px] text-red-300">{nameErr}</p>}
+                </form>
+              )}
+            </div>
+
+            <div className="mx-auto mt-3 flex max-w-sm items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/5 p-3 text-left text-xs">
               <span className="truncate text-white/80">
                 Signed in as <b className="text-sky-300">{me.email ?? "your account"}</b>
               </span>
@@ -675,8 +769,9 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
 
             <div className="mt-7 flex flex-col items-center gap-3">
               <button
-                className="rounded-full bg-sky-400 px-10 py-3 text-lg font-bold text-black transition hover:bg-sky-300"
+                className="rounded-full bg-sky-400 px-10 py-3 text-lg font-bold text-black transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
                 style={{ fontFamily: "var(--font-bangers), cursive", letterSpacing: 2 }}
+                disabled={!username || editingName}
                 onClick={() => engineRef.current?.requestLock()}
               >
                 {started ? "RESUME" : "CAST OFF"}
@@ -692,5 +787,29 @@ export default function Game({ me, onSignOut }: { me: MeData; onSignOut(): void 
         </div>
       )}
     </main>
+  );
+}
+
+/** One row of the on-screen roster: coloured initial badge, name, what they're up to. */
+function Roster({ id, name, status, you, hotkey }: { id: string; name: string; status: string; you?: boolean; hotkey?: number }) {
+  return (
+    <div
+      className={`flex items-center gap-2 rounded-full py-1 pr-3 pl-1 backdrop-blur ${you ? "bg-sky-500/25 ring-1 ring-sky-300/50" : "bg-black/45 ring-1 ring-white/15"}`}
+    >
+      <span
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white ring-2 ring-white/70"
+        style={{ background: peerColorCss(id) }}
+      >
+        {name.slice(0, 1).toUpperCase()}
+      </span>
+      <span className="min-w-0 flex-1 leading-tight">
+        <span className="block truncate text-xs font-bold text-white">
+          {name}
+          {you && <span className="ml-1 font-normal text-sky-200">(you)</span>}
+        </span>
+        <span className="block truncate text-[10px] text-white/60">{status}</span>
+      </span>
+      {hotkey !== undefined && <span className="rounded border border-white/30 px-1 text-[10px] text-white/70">V·{hotkey}</span>}
+    </div>
   );
 }

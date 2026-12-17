@@ -59,6 +59,9 @@ export default function Login({ onSignedIn, notice }: { onSignedIn(): Promise<vo
             <p className="rounded bg-sky-400/10 p-3 text-sky-200">
               We sent a sign-in link to <b>{email}</b>. Open it in <b>this browser</b> and you&apos;ll be signed in — this page continues on its own.
             </p>
+            <p className="rounded bg-yellow-300/10 p-3 text-yellow-200">
+              <b>Can&apos;t see it?</b> Check your <b>spam / junk</b> folder (and Promotions) — it can take a minute to arrive.
+            </p>
             <div className="flex justify-center gap-4 text-white/50">
               <button type="button" disabled={busy} className="underline hover:text-white disabled:opacity-50" onClick={() => sendLink()}>
                 {busy ? "Sending…" : "Resend link"}

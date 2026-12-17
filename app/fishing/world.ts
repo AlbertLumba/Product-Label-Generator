@@ -43,14 +43,55 @@ export function inLake(x: number, z: number, margin = 0): boolean {
 }
 
 /**
- * Spots on the lake where other players' platforms appear (the same list on every client).
- * Only spots with open water around them are used.
+ * A "place" is a pier reaching into the lake from the shore, with an aquarium on the land behind it —
+ * exactly like the local player's own pier. Other players get one each, spaced around the shoreline.
+ * Local coordinates: the origin is the shore point, local -z points out over the water, local +z is land.
+ * `phi` rotates local space into world space (the home pier is the identity: shore at z = 8, phi = 0).
  */
-const SITE_CANDIDATES: [number, number][] = [
-  [-26, -10], [26, -12], [-40, -30], [40, -30], [-18, -36], [18, -38], [-8, -52], [10, -54], [-52, -14], [52, -16], [-30, -50], [32, -50],
-];
-export const SITES = SITE_CANDIDATES.filter(([x, z]) => inLake(x, z, 8)).slice(0, 8).map(([x, z]) => ({ x, z }));
+export interface Site {
+  x: number;
+  z: number;
+  phi: number;
+}
+export const HOME_SITE: Site = { x: 0, z: 8, phi: 0 };
+const SITE_ANGLES = [1.02, 2.12, 0.37, 2.77, 3.81, 4.41, 5.01, 5.61]; // ellipse angles (π/2 is the home pier)
+export const SITES: Site[] = SITE_ANGLES.map((th) => {
+  const e = lakeEdge(th);
+  const a = lakeEdge(th - 0.01);
+  const b = lakeEdge(th + 0.01);
+  const l = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+  let nx = -(b.z - a.z) / l;
+  let nz = (b.x - a.x) / l;
+  if (nx * (LAKE.cx - e.x) + nz * (LAKE.cz - e.z) < 0) {
+    nx = -nx;
+    nz = -nz;
+  }
+  return { x: e.x, z: e.z, phi: Math.atan2(-nx, -nz) }; // local -z points along the inward normal
+});
 export const SITE_COUNT = SITES.length;
+/** local pier coordinates -> world */
+export function siteToWorld(s: Site, lx: number, lz: number): { x: number; z: number } {
+  const c = Math.cos(s.phi);
+  const sn = Math.sin(s.phi);
+  return { x: s.x + lx * c + lz * sn, z: s.z - lx * sn + lz * c };
+}
+/** world -> local pier coordinates */
+export function worldToSite(s: Site, x: number, z: number): { lx: number; lz: number } {
+  const c = Math.cos(s.phi);
+  const sn = Math.sin(s.phi);
+  const dx = x - s.x;
+  const dz = z - s.z;
+  return { lx: dx * c - dz * sn, lz: dx * sn + dz * c };
+}
+/** is this world point on (or right beside) any pier — own or another player's? */
+export function onAnyPier(x: number, z: number): boolean {
+  if (Math.abs(x) < 1.7 && z > 0.5 && z < 9) return true;
+  return SITES.some((s) => {
+    const { lx, lz } = worldToSite(s, x, z);
+    return Math.abs(lx) < 1.9 && lz > -7.6 && lz < 3;
+  });
+}
+const nearSite = (x: number, z: number, r: number) => SITES.some((s) => Math.hypot(x - s.x, z - s.z) < r);
 
 function rng(seed: number) {
   return () => {
@@ -352,6 +393,7 @@ normal = normalize(normal + (viewMatrix * vec4(nOff, 0.0)).xyz);`,
     const x = e.x + (dx / l) * out;
     const z = e.z + (dz / l) * out;
     if (z > -4 && Math.abs(x) < 14) continue; // keep the pier, the tank and the view in front clear
+    if (nearSite(x, z, 13)) continue; // other players' piers + aquariums
     addTree(x, z);
   }
   for (let i = 0; i < 18; i++) {
@@ -365,6 +407,7 @@ normal = normalize(normal + (viewMatrix * vec4(nOff, 0.0)).xyz);`,
     const r = new THREE.Mesh(new THREE.DodecahedronGeometry(between(0.4, 1.1), 0), rockMat);
     const e = lakeEdge(between(0, Math.PI * 2), between(-0.5, 0.6));
     if (e.z > 1 && Math.abs(e.x) < 6) continue; // not under the pier
+    if (nearSite(e.x, e.z, 6)) continue;
     r.position.set(e.x, 0.1, e.z);
     r.rotation.set(rand() * 3, rand() * 3, rand() * 3);
     scene.add(r);
@@ -396,6 +439,7 @@ normal = normalize(normal + (viewMatrix * vec4(nOff, 0.0)).xyz);`,
   for (let i = 0; i < 70; i++) {
     const e = lakeEdge(between(0, Math.PI * 2), between(0.6, 1.8));
     if (e.z > 0 && Math.abs(e.x) < 5) continue; // leave the water in front of the pier open
+    if (nearSite(e.x, e.z, 6)) continue;
     addReeds(e.x, e.z);
   }
 

@@ -1,8 +1,8 @@
 import * as THREE from "three";
 import { pickSpecies, SPECIES, type Species } from "./species";
 import { buildFish, disposeObject, type FishRig } from "./fishModel";
-import { buildWorld, waveH, inLake, LAKE, SITES } from "./world";
-import { createPeers, PIER } from "./peers";
+import { buildWorld, waveH, inLake, LAKE, SITES, siteToWorld, worldToSite, onAnyPier } from "./world";
+import { createPeers } from "./peers";
 import type { Peer } from "./multiplayer";
 
 export type HintTone = "normal" | "alert" | "warn";
@@ -116,7 +116,7 @@ const EYE = new THREE.Vector3(0, 2.05, 3.2); // the player's eye; x/z change as 
 const WALK = { minX: -1.15, maxX: 1.15, minZ: 1.5, maxZ: 8.45, speed: 2.6, run: 4.2 };
 const FISH_X = 75;
 const FISH_Z_MAX = 5;
-const FISH_COUNT = 18;
+const FISH_COUNT = 30;
 const ROD_BASE = 0.42;
 const ROD_POS = { x: 0.27, y: -0.2, z: -0.5 }; // where the rod + hands sit in the first-person view
 
@@ -807,8 +807,9 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     const site = peer ? SITES[peer.site] : undefined;
     if (!peer || !site || phase !== "idle" || toss) return false;
     spot = peer.site;
-    EYE.set(site.x, 2.05, site.z + 1.1);
-    yaw = Math.atan2(-(LAKE.cx - EYE.x), -(LAKE.cz - EYE.z)); // look out over the lake
+    const start = siteToWorld(site, 0, -0.6); // land end of their pier
+    EYE.set(start.x, 2.05, start.z);
+    yaw = site.phi; // facing out over the water, their aquarium at your back
     pitch = -0.12;
     turnTo = null;
     vx = 0;
@@ -927,9 +928,9 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
   /** a random spot of open water within fishing range of the pier */
   function randomLakePoint(margin: number) {
     for (let tries = 0; tries < 40; tries++) {
-      const x = rnd(-65, 65);
-      const z = rnd(-75, -2);
-      if (inLake(x, z, margin) && Math.hypot(x, z - 6) < 60) return { x, z };
+      const x = rnd(-90, 90);
+      const z = rnd(-85, 8);
+      if (inLake(x, z, margin)) return { x, z };
     }
     return { x: 0, z: -20 };
   }
@@ -1120,8 +1121,7 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     const d = clamp(d0 * (1 + clamp(pitch, -0.3, 0.5) * 0.35), 4, 34);
     const tx = EYE.x - Math.sin(yaw) * d;
     const tz = EYE.z - Math.cos(yaw) * d;
-    const valid =
-      inLake(tx, tz, 2) && tz < 7.5 && (Math.abs(tx) > 1.7 || tz < 0.5) && !peers.platformCenters().some((c) => Math.hypot(tx - c.x, tz - c.z) < 3.4);
+    const valid = inLake(tx, tz, 2) && !onAnyPier(tx, tz); // open water only — not the bank, not a pier
     swingT = 0.2;
     if (!valid) {
       cb.onToast("Aim at open water!");
@@ -1838,10 +1838,19 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     const ease = 1 - Math.exp(-dt * 10);
     vx += (wantX - vx) * ease;
     vz += (wantZ - vz) * ease;
-    const site = spot !== null ? SITES[spot] : undefined;
-    const wb = site ? { minX: site.x - 1.9, maxX: site.x + 1.9, minZ: site.z - 1.3, maxZ: site.z + 1.3 } : WALK;
-    EYE.x = clamp(EYE.x + vx * dt, wb.minX, wb.maxX);
-    EYE.z = clamp(EYE.z + vz * dt, wb.minZ, wb.maxZ);
+    const visited = spot !== null ? SITES[spot] : undefined;
+    if (visited) {
+      // another player's pier: same size as the home one, clamped in that pier's own frame
+      EYE.x += vx * dt;
+      EYE.z += vz * dt;
+      const l = worldToSite(visited, EYE.x, EYE.z);
+      const w = siteToWorld(visited, clamp(l.lx, WALK.minX, WALK.maxX), clamp(l.lz, WALK.minZ - 8, WALK.maxZ - 8));
+      EYE.x = w.x;
+      EYE.z = w.z;
+    } else {
+      EYE.x = clamp(EYE.x + vx * dt, WALK.minX, WALK.maxX);
+      EYE.z = clamp(EYE.z + vz * dt, WALK.minZ, WALK.maxZ);
+    }
     const moving = Math.hypot(vx, vz);
     walkT += dt * moving * 2.6;
     if (turnTo !== null) {
@@ -1876,11 +1885,12 @@ export function createEngine(container: HTMLElement, cb: EngineCallbacks): Engin
     if (poseT > 0.2) {
       poseT = 0;
       const s = spot !== null ? SITES[spot] : undefined;
-      cb.onPose(
-        s
-          ? { site: spot, ox: EYE.x - s.x, oz: EYE.z - s.z, yaw }
-          : { site: null, ox: (EYE.x - PIER.x) / 0.5, oz: (EYE.z - PIER.z) / 2, yaw },
-      );
+      if (s) {
+        const l = worldToSite(s, EYE.x, EYE.z);
+        cb.onPose({ site: spot, ox: l.lx, oz: l.lz, yaw: yaw - s.phi });
+      } else {
+        cb.onPose({ site: null, ox: EYE.x, oz: EYE.z - 8, yaw });
+      }
     }
     updateCatchAct(dt);
     updateToss(dt);
